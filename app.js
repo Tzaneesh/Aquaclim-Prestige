@@ -9195,28 +9195,16 @@ function setConditions(type) {
   const cbClientPart = document.getElementById("clientParticulier");
   const cbClientSyn = document.getElementById("clientSyndic");
 
+  // ℹ️ On ne pré-remplit PLUS le champ Notes/Conditions : il reste vierge.
+  //    Les conditions de règlement standard s'affichent déjà automatiquement
+  //    sur le PDF ; ce champ sert uniquement à AJOUTER une mention personnalisée.
   if (type === "particulier") {
     if (cbClientPart) cbClientPart.checked = true;
     if (cbClientSyn) cbClientSyn.checked = false;
-
-    if (notesEl) {
-      notesEl.value =
-        "Règlement à réception de facture.\n" +
-        "Aucun escompte pour paiement anticipé.";
-      // ✅ pas d'indemnité 40€ en B2C
-    }
   } else if (type === "agence") {
     // chez toi "agence" = syndic/pro
     if (cbClientSyn) cbClientSyn.checked = true;
     if (cbClientPart) cbClientPart.checked = false;
-
-    if (notesEl) {
-      notesEl.value =
-        "Paiement à 30 jours fin de mois.\n" +
-        "Aucun escompte pour paiement anticipé.\n" +
-        "En cas de retard de paiement : pénalités de retard calculées sur la base de trois fois le taux d’intérêt légal, ainsi qu’une indemnité forfaitaire pour frais de recouvrement de 40 € (articles L441-10 et D441-5 du Code de commerce).";
-
-    }
   }
 
   onClientTypeChange();
@@ -15467,10 +15455,17 @@ const TERMS_SYNDIC =
       (billingLine ? "Mode de facturation : " + billingLine + "\n\n" : "") +
       (isSyndic ? TERMS_SYNDIC : TERMS_PARTICULIER);
 
+    // ✅ Notes / conditions personnalisées saisies dans le formulaire
+    //    (avant, elles étaient ignorées sur les devis).
+    const _customNotes = String(doc.notes || "").trim();
+    const devisConditionsFull = _customNotes
+      ? devisConditions + "\n\n" + _customNotes
+      : devisConditions;
+
     notesHtml = `
   <div class="conditions-block">
     <div class="conditions-title">Conditions de règlement</div>
-    <p>${devisConditions.replace(/\n/g, "<br>")}</p>
+    <p>${devisConditionsFull.replace(/\n/g, "<br>")}</p>
   </div>
 `;
   } else {
