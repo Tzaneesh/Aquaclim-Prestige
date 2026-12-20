@@ -1196,14 +1196,14 @@
       <button class="btn action-button" onclick="saveDocument()">💾 Enregistrer</button>
       <button class="btn action-button" onclick="openPrintable()">🖨️ Imprimer</button>
       <button class="btn action-button" onclick="duplicateCurrent()">🧾 Dupliquer</button>
-      <button id="transformButton" class="btn btn-success" style="display:none;" onclick="transformToInvoice()">🔁 Facture</button>
+      <button id="transformButton" class="btn btn-success js-transform-invoice" style="display:none;" onclick="transformToInvoice()">🔁 Facture</button>
       <button class="btn action-button js-transform-devis" style="display:none;" onclick="transformToDevis()">🔁 En devis</button>
 <button class="btn action-button js-rapport-btn" onclick="onGenerateRapportFromCurrent()">
   📝 Générer rapport d’intervention
 </button>
 
 
-  <button id="contractFromDevisButton" class="btn action-button" style="display:none;" onclick="createContractFromDevis()">📘 Contrat</button>
+  <button id="contractFromDevisButton" class="btn action-button js-contract-from-devis" style="display:none;" onclick="createContractFromDevis()">📘 Contrat</button>
 <button class="btn action-button" type="button" onclick="openSendPopup()">📤 Envoyer au client</button>
 <button class="btn action-button facturx-btn" type="button" style="display:none;" onclick="exportFacturX()">🧾 Factur-X (XML)</button>
 
@@ -1613,14 +1613,14 @@
       <button class="btn action-button" onclick="saveDocument()">💾 Enregistrer</button>
       <button class="btn action-button" onclick="openPrintable()">🖨️ Imprimer</button>
       <button class="btn action-button" onclick="duplicateCurrent()">🧾 Dupliquer</button>
-      <button id="transformButton" class="btn btn-success" style="display:none;" onclick="transformToInvoice()">🔁 Facture</button>
+      <button id="transformButton" class="btn btn-success js-transform-invoice" style="display:none;" onclick="transformToInvoice()">🔁 Facture</button>
       <button class="btn action-button js-transform-devis" style="display:none;" onclick="transformToDevis()">🔁 En devis</button>
 <button class="btn action-button js-rapport-btn" onclick="onGenerateRapportFromCurrent()">
   📝 Générer rapport d’intervention
 </button>
 
 
-  <button id="contractFromDevisButton" class="btn action-button" style="display:none;" onclick="createContractFromDevis()">📘 Contrat</button>
+  <button id="contractFromDevisButton" class="btn action-button js-contract-from-devis" style="display:none;" onclick="createContractFromDevis()">📘 Contrat</button>
 <button class="btn action-button" type="button" onclick="openSendPopup()">📤 Envoyer au client</button>
 <button class="btn action-button facturx-btn" type="button" style="display:none;" onclick="exportFacturX()">🧾 Factur-X (XML)</button>
 
@@ -2312,7 +2312,7 @@
         <div class="ca-summary-sub" id="caSummaryUnpaidCount">– factures impayées</div>
       </div>
 
-      <div class="ca-summary-card">
+      <div class="ca-summary-card" id="caSummaryTVACard">
         <div class="ca-summary-label">TVA collectée</div>
         <div class="ca-summary-value" id="caSummaryTVA">–</div>
         <div class="ca-summary-sub" id="caSummaryTVARate">TVA moyenne : –</div>

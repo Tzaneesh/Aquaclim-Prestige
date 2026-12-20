@@ -5269,6 +5269,11 @@ body.dark-mode .dash-extended-value { color: #5b9ee1; }
   .top-nav { display: none !important; }
 
   /* ── 3. Bottom navigation bar ── */
+  /* Le badge de synchro ne doit pas recouvrir la barre de nav du bas */
+  .offline-badge {
+    bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+  }
+
   .mobile-bottom-nav {
     display: flex;
     position: fixed;

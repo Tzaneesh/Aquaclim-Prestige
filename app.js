@@ -1379,7 +1379,9 @@ function bootFirebaseAuth() {
   // Récupère le retour de connexion par redirection (et affiche l'erreur éventuelle)
   auth.getRedirectResult().catch((e) => {
     console.warn("getRedirectResult:", e && e.code);
-    if (typeof _showSignInError === "function") _showSignInError(e);
+    // N'affiche l'erreur que si on n'est PAS déjà connecté (évite les messages trompeurs
+    // quand le navigateur bloque juste le stockage de session — ex. Brave)
+    if (!auth.currentUser && typeof _showSignInError === "function") _showSignInError(e);
   });
 
   auth.onAuthStateChanged((user) => {
@@ -1390,9 +1392,12 @@ function bootFirebaseAuth() {
         initFirebase(); // démarre db + écouteurs (compte autorisé uniquement)
       }
     } else {
-      // Connecté avec un mauvais compte → on déconnecte et on explique
+      // Connecté avec un mauvais compte → on déconnecte et on explique (avec l'email utilisé)
       if (user) {
-        _showLoginGate("Ce compte Google n'est pas autorisé. Utilise ton compte AquaClim.");
+        _showLoginGate(
+          "Le compte « " + (user.email || "inconnu") + " » n'est pas autorisé.\n" +
+          "Comptes acceptés : " + _ALLOWED_EMAILS.join(" ou ") + "."
+        );
         try { auth.signOut(); } catch (e) {}
       } else {
         _showLoginGate();
@@ -4627,6 +4632,18 @@ function renderCAReport() {
     summaryTVARate.textContent =
       totalHT > 0 ? `TVA moyenne : ${rate.toFixed(1)} %` : "TVA moyenne : –";
   }
+
+  // 🙈 En franchise de TVA (micro), la carte "TVA collectée" est toujours à 0 → inutile.
+  try {
+    const _tvaCard = document.getElementById("caSummaryTVACard");
+    if (_tvaCard) {
+      const _franchise =
+        typeof getMicroTVAStatus === "function" &&
+        getMicroTVAStatus() &&
+        getMicroTVAStatus().mode === "franchise";
+      _tvaCard.style.display = _franchise ? "none" : "";
+    }
+  } catch (e) {}
 
   // ===== 🧮 Ce qu'il te reste : URSSAF + impôts estimés (sur le CA ENCAISSÉ) =====
   {
@@ -8051,8 +8068,6 @@ function updateDocType() {
 }
 
 function updateTransformButtonVisibility() {
-  const transformBtn = document.getElementById("transformButton");
-  const contractBtn = document.getElementById("contractFromDevisButton");
   const rapportBtns = document.querySelectorAll(".js-rapport-btn");
   const typeSelect = document.getElementById("docType");
   const type = typeSelect ? typeSelect.value : "devis";
@@ -8060,12 +8075,15 @@ function updateTransformButtonVisibility() {
   const canTransform = type === "devis" && !!currentDocumentId;
   const isDevis = type === "devis";
 
-  if (transformBtn) {
-    transformBtn.style.display = canTransform ? "inline-block" : "none";
-  }
-  if (contractBtn) {
-    contractBtn.style.display = canTransform ? "inline-block" : "none";
-  }
+  // ⚠️ Ces boutons existent en double (barre du haut ET du bas) → on les cible
+  //    TOUS par classe (getElementById ne renvoyait que le 1er, donc ceux du bas
+  //    ne s'affichaient jamais).
+  document.querySelectorAll(".js-transform-invoice").forEach((btn) => {
+    btn.style.display = canTransform ? "inline-block" : "none";
+  });
+  document.querySelectorAll(".js-contract-from-devis").forEach((btn) => {
+    btn.style.display = canTransform ? "inline-block" : "none";
+  });
 
   // 🔁 Bouton "Transformer en devis" : visible pour une FACTURE enregistrée
   const canTransformToDevis = type === "facture" && !!currentDocumentId;
