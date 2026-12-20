@@ -1331,28 +1331,11 @@ function signInWithGoogle() {
     }
     const auth = firebase.auth();
     const provider = new firebase.auth.GoogleAuthProvider();
-    if (note) note.textContent = "Connexion en cours…";
+    if (note) note.textContent = "Redirection vers Google…";
 
-    // iPhone / PWA : le popup est souvent bloqué → redirection
-    if (typeof isIOS === "function" && isIOS()) {
-      auth.signInWithRedirect(provider).catch((e) => _showSignInError(e));
-      return;
-    }
-
-    auth.signInWithPopup(provider)
-      .then(() => { if (note) note.textContent = ""; })
-      .catch((e) => {
-        const c = e && e.code;
-        if (c === "auth/popup-blocked") {
-          // popup bloqué → on tente la redirection
-          auth.signInWithRedirect(provider).catch((e2) => _showSignInError(e2));
-        } else if (c === "auth/popup-closed-by-user" || c === "auth/cancelled-popup-request") {
-          if (note) note.textContent = ""; // annulé par l'utilisateur, pas une erreur
-        } else {
-          // Autres cas (ex. file://, domaine non autorisé…) → message clair, pas de redirection inutile
-          _showSignInError(e);
-        }
-      });
+    // ✅ Redirection (et non popup) : fiable partout — Brave, iPhone/PWA, etc.
+    //    (le popup d'auth est souvent bloqué ou affiché blanc.)
+    auth.signInWithRedirect(provider).catch((e) => _showSignInError(e));
   } catch (e) {
     _showSignInError(e);
   }
@@ -1393,8 +1376,11 @@ function bootFirebaseAuth() {
 
   const auth = firebase.auth();
   try { auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL); } catch (e) {}
-  // Récupère le retour de connexion par redirection (iPhone)
-  auth.getRedirectResult().catch((e) => console.warn("getRedirectResult:", e && e.code));
+  // Récupère le retour de connexion par redirection (et affiche l'erreur éventuelle)
+  auth.getRedirectResult().catch((e) => {
+    console.warn("getRedirectResult:", e && e.code);
+    if (typeof _showSignInError === "function") _showSignInError(e);
+  });
 
   auth.onAuthStateChanged((user) => {
     if (_isAuthorizedUser(user)) {
