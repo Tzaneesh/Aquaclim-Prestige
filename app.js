@@ -1306,22 +1306,55 @@ function _hideLoginGate() {
   if (g) g.classList.add("hidden");
 }
 
+function _showSignInError(e) {
+  const note = document.getElementById("loginGateNote");
+  const code = (e && e.code) || "";
+  let msg = (e && e.message) || "Erreur inconnue";
+  if (code === "auth/operation-not-allowed")
+    msg = "La connexion Google n'est pas activée dans Firebase (Authentication → Sign-in method → Google).";
+  else if (code === "auth/unauthorized-domain")
+    msg = "Ce site n'est pas autorisé dans Firebase (Authentication → Settings → Authorized domains : ajoute " + location.hostname + ").";
+  else if (code === "auth/configuration-not-found")
+    msg = "Authentication pas encore configuré dans Firebase (clique « Get started », puis active Google).";
+  else if (code === "auth/operation-not-supported-in-this-environment")
+    msg = "Ouvre l'app par son adresse web (https://…), pas en ouvrant le fichier directement. La connexion Google ne marche qu'en ligne.";
+  if (note) note.textContent = "⚠️ " + msg + (code ? "  [" + code + "]" : "");
+  console.error("Connexion Google:", code, e);
+}
+
 function signInWithGoogle() {
+  const note = document.getElementById("loginGateNote");
   try {
-    if (!window.firebase || typeof firebase.auth !== "function") return;
+    if (!window.firebase || typeof firebase.auth !== "function") {
+      if (note) note.textContent = "⚠️ Firebase Auth non chargé (vérifie ta connexion internet).";
+      return;
+    }
     const auth = firebase.auth();
     const provider = new firebase.auth.GoogleAuthProvider();
+    if (note) note.textContent = "Connexion en cours…";
+
     // iPhone / PWA : le popup est souvent bloqué → redirection
     if (typeof isIOS === "function" && isIOS()) {
-      auth.signInWithRedirect(provider);
-    } else {
-      auth.signInWithPopup(provider).catch((e) => {
-        console.warn("Popup connexion échoué → repli redirection", e && e.code);
-        try { auth.signInWithRedirect(provider); } catch (_) {}
-      });
+      auth.signInWithRedirect(provider).catch((e) => _showSignInError(e));
+      return;
     }
+
+    auth.signInWithPopup(provider)
+      .then(() => { if (note) note.textContent = ""; })
+      .catch((e) => {
+        const c = e && e.code;
+        if (c === "auth/popup-blocked") {
+          // popup bloqué → on tente la redirection
+          auth.signInWithRedirect(provider).catch((e2) => _showSignInError(e2));
+        } else if (c === "auth/popup-closed-by-user" || c === "auth/cancelled-popup-request") {
+          if (note) note.textContent = ""; // annulé par l'utilisateur, pas une erreur
+        } else {
+          // Autres cas (ex. file://, domaine non autorisé…) → message clair, pas de redirection inutile
+          _showSignInError(e);
+        }
+      });
   } catch (e) {
-    console.error("signInWithGoogle:", e);
+    _showSignInError(e);
   }
 }
 
