@@ -20,6 +20,14 @@
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.3);
 }
 .login-gate-logo { font-size: 42px; margin-bottom: 6px; }
+.login-gate-img {
+  width: 92px;
+  height: 92px;
+  object-fit: contain;
+  border-radius: 50%;
+  margin: 0 auto 8px;
+  display: block;
+}
 .login-gate-card h2 { margin: 0 0 10px; color: #1e3a8a; font-size: 22px; }
 .login-gate-text { color: #475569; font-size: 14px; line-height: 1.5; margin: 0 0 18px; }
 .login-gate-btn { width: 100%; font-size: 16px; padding: 12px; margin-bottom: 10px; }
@@ -114,8 +122,15 @@ body {
 }
 
 .header-logo {
-    height: 90px;
-    width: auto;
+    height: 84px;
+    width: 84px;
+    object-fit: contain;
+    background: #fff;
+    border-radius: 50%;
+    padding: 7px;
+    box-sizing: border-box;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.18);
+    flex-shrink: 0;
 }
 
 .header h1 {
@@ -5255,7 +5270,7 @@ body.dark-mode .dash-extended-value { color: #5b9ee1; }
     gap: 10px;
     text-align: left;
   }
-  .header-logo { height: 42px; }
+  .header-logo { height: 48px; width: 48px; padding: 4px; }
   .header h1 { font-size: 16px; margin-bottom: 0; font-weight: 700; }
   .header p.subtitle { font-size: 11px; font-weight: 600; display: none; }
   .header p.contact  { display: none; }
@@ -5971,13 +5986,51 @@ body.dark-mode .empty-state .empty-title { color: #e2e8f0; }
     .form-group { margin-bottom: 14px; }
     .card { padding: 14px; }
 
-    /* Boutons d'action du formulaire en pleine largeur, empilés */
+    /* Boutons d'action du formulaire : 2 par ligne + compacts (gain de place) */
+    #formView > .actions,
+    #contractView .actions {
+        display: flex;
+        flex-direction: row;
+        flex-wrap: wrap;
+        gap: 7px;
+    }
     #formView > .actions .btn,
     #contractView .actions .btn {
-        flex: 1 1 100%;
+        flex: 1 1 calc(50% - 5px);
+        font-size: 13.5px;
+        padding: 10px 6px;
+        margin: 0;
     }
 
     /* Total collant un peu plus compact */
-    #formStickyTotal { padding: 9px 16px; bottom: 10px; }
+    #formStickyTotal { padding: 9px 16px; bottom: calc(72px + env(safe-area-inset-bottom, 0px)); }
     #formStickyTotal .fst-amount { font-size: 17px; }
+
+    /* 📱 Tableaux larges : scroll horizontal FLUIDE (plus de colonnes coupées) */
+    .table,
+    .ca-table,
+    .documents-table,
+    .client-stats-table,
+    .health-table,
+    .document-health-table {
+        display: block;
+        width: 100%;
+        max-width: 100%;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+    }
+    .table td, .table th,
+    .ca-table td, .ca-table th,
+    .documents-table td, .documents-table th,
+    .client-stats-table td, .client-stats-table th {
+        white-space: nowrap;
+    }
+    /* Tarifs : on laisse respirer (2 colonnes) + scroll si besoin */
+    .tarifs-table {
+        display: block;
+        width: 100%;
+        max-width: 100%;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+    }
 }

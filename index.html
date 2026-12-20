@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AquaClim Prestige - Devis & Factures</title>
+  <!-- 🖼️ Icône d'onglet (favicon) + icône pour l'écran d'accueil iPhone -->
+  <link rel="icon" type="image/png" href="logo.png" />
+  <link rel="apple-touch-icon" href="logo.png" />
   <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css" />
 
@@ -20,7 +23,7 @@
 <!-- 🔒 Écran de connexion (sécurité Firestore) -->
 <div id="loginGate" class="login-gate hidden">
   <div class="login-gate-card">
-    <div class="login-gate-logo">🔒</div>
+    <img src="logo.png" alt="AquaClim Prestige" class="login-gate-img">
     <h2>AquaClim Prestige</h2>
     <p class="login-gate-text">Connecte-toi avec ton compte Google pour <strong>sécuriser</strong> et <strong>synchroniser</strong> tes données entre tes appareils.</p>
     <button class="btn btn-primary login-gate-btn" type="button" onclick="signInWithGoogle()">
@@ -2376,6 +2379,9 @@
             <th class="text-right">TVA</th>
             <th class="text-right">CA TTC</th>
             <th class="text-right">Payé</th>
+            <th class="text-right">URSSAF (est.)</th>
+            <th class="text-right">Impôts (est.)</th>
+            <th class="text-right">Net (est.)</th>
             <th class="text-right">Impayé</th>
             <th class="text-right">% réglé</th>
             <th class="text-right"># factures (payées / impayées)</th>

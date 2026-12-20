@@ -4758,6 +4758,17 @@ function renderCAReport() {
 
     const _isCurYear = (selectedYear == null || selectedYear === now.getFullYear());
 
+    // Taux URSSAF + impôts (mêmes que la carte "Ce qu'il te reste") → colonnes mensuelles.
+    // On lit la mémoire en priorité (le tableau se rend avant la carte).
+    const _uRateSaved = parseFloat(localStorage.getItem("caUrssafRate"));
+    const _uRate = isFinite(_uRateSaved)
+      ? _uRateSaved
+      : (parseFloat(document.getElementById("caUrssafRate")?.value) || 21.2);
+    const _iRateSaved = parseFloat(localStorage.getItem("caImpotRate"));
+    const _iRate = isFinite(_iRateSaved)
+      ? _iRateSaved
+      : (parseFloat(document.getElementById("caImpotRate")?.value) || 6);
+
     report.months.forEach((m, idx) => {
       const tr = document.createElement("tr");
 
@@ -4773,6 +4784,10 @@ function renderCAReport() {
       const unpaid = m.unpaidTTC;
       const count = m.paidCount + m.unpaidCount;
       const pct = total > 0 ? (paid / total) * 100 : 0;
+      // URSSAF + impôts estimés du mois = sur l'ENCAISSÉ (payé ce mois-là)
+      const urssafMois = paid * _uRate / 100;
+      const impotMois = paid * _iRate / 100;
+      const netMois = paid - urssafMois - impotMois;
 
       tr.innerHTML =
         `<td>${monthLabel}</td>` +
@@ -4780,6 +4795,9 @@ function renderCAReport() {
         `<td class="text-right">${formatEuroCA(m.totalTVA)}</td>` +
         `<td class="text-right">${formatEuroCA(total)}</td>` +
         `<td class="text-right">${formatEuroCA(paid)}</td>` +
+        `<td class="text-right" style="color:#b45309;">${paid > 0 ? "− " + formatEuroCA(urssafMois) : "–"}</td>` +
+        `<td class="text-right" style="color:#b45309;">${paid > 0 ? "− " + formatEuroCA(impotMois) : "–"}</td>` +
+        `<td class="text-right" style="color:#15803d;font-weight:700;">${paid > 0 ? formatEuroCA(netMois) : "–"}</td>` +
         `<td class="text-right">${formatEuroCA(unpaid)}</td>` +
         `<td class="text-right">${total > 0 ? pct.toFixed(1) + " %" : "–"}</td>` +
         `<td class="text-right">${count} (${m.paidCount} / ${m.unpaidCount})</td>`;
