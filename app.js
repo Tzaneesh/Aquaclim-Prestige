@@ -1331,11 +1331,32 @@ function signInWithGoogle() {
     }
     const auth = firebase.auth();
     const provider = new firebase.auth.GoogleAuthProvider();
-    if (note) note.textContent = "Redirection vers Google…";
 
-    // ✅ Redirection (et non popup) : fiable partout — Brave, iPhone/PWA, etc.
-    //    (le popup d'auth est souvent bloqué ou affiché blanc.)
-    auth.signInWithRedirect(provider).catch((e) => _showSignInError(e));
+    // 📱 iPhone/iPad (Safari) : le popup est bloqué → redirection.
+    // 💻 PC (Chrome/Brave…) : popup → la session reste sur TON site (1er domaine)
+    //    et « tient » après connexion (la redirection, elle, perd la session
+    //    entre github.io et firebaseapp.com).
+    if (typeof isIOS === "function" && isIOS()) {
+      if (note) note.textContent = "Redirection vers Google…";
+      auth.signInWithRedirect(provider).catch((e) => _showSignInError(e));
+      return;
+    }
+
+    if (note) note.textContent = "Connexion en cours…";
+    auth.signInWithPopup(provider)
+      .then(() => { if (note) note.textContent = ""; })
+      .catch((e) => {
+        const c = e && e.code;
+        if (c === "auth/popup-closed-by-user" || c === "auth/cancelled-popup-request") {
+          if (note) note.textContent = ""; // annulé par l'utilisateur
+        } else if (c === "auth/popup-blocked") {
+          // popup bloqué (ex. Brave) → on tente la redirection
+          if (note) note.textContent = "Popup bloqué, redirection…";
+          auth.signInWithRedirect(provider).catch((e2) => _showSignInError(e2));
+        } else {
+          _showSignInError(e);
+        }
+      });
   } catch (e) {
     _showSignInError(e);
   }
