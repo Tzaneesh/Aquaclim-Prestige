@@ -1279,10 +1279,125 @@ try {
 
 /// ================== FIREBASE / SYNC ==================
 
+// ========================================================================
+// 🔒 AUTHENTIFICATION (Google) — sécurise l'accès à Firestore
+// ========================================================================
+
+// Comptes autorisés à accéder aux données (en minuscules)
+const _ALLOWED_EMAILS = [
+  "aquaclimprestige@gmail.com",
+  "lleblevennec@gmail.com",
+];
+
+function _isAuthorizedUser(user) {
+  if (!user || !user.email) return false;
+  return _ALLOWED_EMAILS.indexOf(String(user.email).toLowerCase()) !== -1;
+}
+
+function _showLoginGate(msg) {
+  const g = document.getElementById("loginGate");
+  if (g) g.classList.remove("hidden");
+  const n = document.getElementById("loginGateNote");
+  if (n) n.textContent = msg || "";
+}
+
+function _hideLoginGate() {
+  const g = document.getElementById("loginGate");
+  if (g) g.classList.add("hidden");
+}
+
+function signInWithGoogle() {
+  try {
+    if (!window.firebase || typeof firebase.auth !== "function") return;
+    const auth = firebase.auth();
+    const provider = new firebase.auth.GoogleAuthProvider();
+    // iPhone / PWA : le popup est souvent bloqué → redirection
+    if (typeof isIOS === "function" && isIOS()) {
+      auth.signInWithRedirect(provider);
+    } else {
+      auth.signInWithPopup(provider).catch((e) => {
+        console.warn("Popup connexion échoué → repli redirection", e && e.code);
+        try { auth.signInWithRedirect(provider); } catch (_) {}
+      });
+    }
+  } catch (e) {
+    console.error("signInWithGoogle:", e);
+  }
+}
+
+function signOutApp() {
+  try { if (window.firebase && firebase.auth) firebase.auth().signOut(); } catch (e) {}
+}
+
+// Point d'entrée au démarrage : on met en place la "porte" d'authentification,
+// et on ne démarre Firestore (db + écouteurs) QUE pour un compte autorisé.
+function bootFirebaseAuth() {
+  if (!window.firebase) {
+    console.error("Firebase non disponible");
+    return;
+  }
+
+  // 🛟 Garde-fou : si le SDK Auth n'est pas chargé, on garde le comportement
+  //    d'origine (démarrage direct) pour ne pas casser l'app.
+  if (typeof firebase.auth !== "function") {
+    console.warn("Firebase Auth indisponible → démarrage sans porte de connexion");
+    initFirebase();
+    return;
+  }
+
+  if (window.__authBooted) return;
+  window.__authBooted = true;
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyDLrNwmfmbpmGkJYdswlOP3qSgFMbCjy0k",
+    authDomain: "aquaclim-prestige-e70d6.firebaseapp.com",
+    projectId: "aquaclim-prestige-e70d6",
+    storageBucket: "aquaclim-prestige-e70d6.firebasestorage.app",
+    messagingSenderId: "305566055348",
+    appId: "1:305566055348:web:175c174c115ca457bd50e1",
+  };
+  if (firebase.apps.length === 0) firebase.initializeApp(firebaseConfig);
+
+  const auth = firebase.auth();
+  try { auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL); } catch (e) {}
+  // Récupère le retour de connexion par redirection (iPhone)
+  auth.getRedirectResult().catch((e) => console.warn("getRedirectResult:", e && e.code));
+
+  auth.onAuthStateChanged((user) => {
+    if (_isAuthorizedUser(user)) {
+      _hideLoginGate();
+      if (!window.__firestoreReady) {
+        window.__firestoreReady = true;
+        initFirebase(); // démarre db + écouteurs (compte autorisé uniquement)
+      }
+    } else {
+      // Connecté avec un mauvais compte → on déconnecte et on explique
+      if (user) {
+        _showLoginGate("Ce compte Google n'est pas autorisé. Utilise ton compte AquaClim.");
+        try { auth.signOut(); } catch (e) {}
+      } else {
+        _showLoginGate();
+      }
+    }
+  });
+}
+
 async function initFirebase() {
   if (!window.firebase) {
     console.error("Firebase non disponible");
     return;
+  }
+
+  // 🔒 Défense en profondeur : si l'authentification est disponible, on n'ouvre
+  //    Firestore QUE pour un compte autorisé (sinon on reste en local).
+  if (typeof firebase.auth === "function") {
+    try {
+      const _u = firebase.auth().currentUser;
+      if (!_isAuthorizedUser(_u)) {
+        console.warn("initFirebase ignoré : aucun compte autorisé connecté.");
+        return;
+      }
+    } catch (e) {}
   }
 
   const firebaseConfig = {
@@ -4492,6 +4607,42 @@ function renderCAReport() {
     const rate = totalHT > 0 ? (totalTVA / totalHT) * 100 : 0;
     summaryTVARate.textContent =
       totalHT > 0 ? `TVA moyenne : ${rate.toFixed(1)} %` : "TVA moyenne : –";
+  }
+
+  // ===== 🧮 Ce qu'il te reste : URSSAF + impôts estimés (sur le CA ENCAISSÉ) =====
+  {
+    const urssafEl = document.getElementById("caUrssafRate");
+    const impotEl = document.getElementById("caImpotRate");
+    if (urssafEl && impotEl) {
+      // Restaure les taux sauvegardés (sauf si l'utilisateur est en train de taper)
+      const savedU = localStorage.getItem("caUrssafRate");
+      const savedI = localStorage.getItem("caImpotRate");
+      if (savedU != null && document.activeElement !== urssafEl) urssafEl.value = savedU;
+      if (savedI != null && document.activeElement !== impotEl) impotEl.value = savedI;
+
+      const base = paidTTC; // CA réellement encaissé = base URSSAF (trésorerie)
+      const uRate = parseFloat(urssafEl.value) || 0;
+      const iRate = parseFloat(impotEl.value) || 0;
+
+      // Mémorise les taux choisis
+      try {
+        localStorage.setItem("caUrssafRate", String(uRate));
+        localStorage.setItem("caImpotRate", String(iRate));
+      } catch (e) {}
+
+      const urssaf = base * uRate / 100;
+      const impot = base * iRate / 100;
+      const net = base - urssaf - impot;
+
+      const _set = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = formatEuroCA(val);
+      };
+      _set("caNetBase", base);
+      _set("caNetUrssaf", urssaf);
+      _set("caNetImpot", impot);
+      _set("caNetRemaining", net);
+    }
   }
 
   const now = new Date();
@@ -26242,11 +26393,11 @@ window.onload = function () {
     subjectInput.dataset.boundManualFlag = "1";
   }
 
-initFirebase().then(() => {
-  if (typeof refreshMicroTVAState === "function") {
-    refreshMicroTVAState(false);
-  }
-});
+// 🔒 Démarrage via la porte d'authentification (Firestore ne démarre que si connecté)
+bootFirebaseAuth();
+if (typeof refreshMicroTVAState === "function") {
+  refreshMicroTVAState(false);
+}
 
   if (typeof initContractsUI === "function") initContractsUI();
 
@@ -26281,11 +26432,10 @@ window.addEventListener("online", () => {
   console.log("[NET] Reconnexion détectée");
   updateOfflineBadge();
   if (!db) {
-    initFirebase()
-      .then(processSyncQueue)
-      .catch(() => {
-        updateOfflineBadge();
-      });
+    // 🔒 On repasse par la porte d'auth : Firestore ne démarre que si connecté
+    try { bootFirebaseAuth(); } catch (e) {}
+    // Si on est déjà connecté, db sera prêt → on vide la file d'attente
+    setTimeout(() => { try { if (db) processSyncQueue(); } catch (e) {} }, 1500);
   } else {
     processSyncQueue();
   }

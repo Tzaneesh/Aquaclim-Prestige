@@ -1,3 +1,31 @@
+/* 🔒 Écran de connexion (sécurité) */
+.login-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  background: linear-gradient(160deg, #1e3a8a, #2563eb);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.login-gate.hidden { display: none !important; }
+.login-gate-card {
+  background: #fff;
+  border-radius: 18px;
+  padding: 28px 24px;
+  max-width: 380px;
+  width: 100%;
+  text-align: center;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.3);
+}
+.login-gate-logo { font-size: 42px; margin-bottom: 6px; }
+.login-gate-card h2 { margin: 0 0 10px; color: #1e3a8a; font-size: 22px; }
+.login-gate-text { color: #475569; font-size: 14px; line-height: 1.5; margin: 0 0 18px; }
+.login-gate-btn { width: 100%; font-size: 16px; padding: 12px; margin-bottom: 10px; }
+.login-gate-note { color: #dc2626; font-size: 13px; font-weight: 600; min-height: 0; margin: 4px 0; }
+.login-gate-sub { color: #94a3b8; font-size: 12px; line-height: 1.4; margin: 10px 0 12px; }
+
 /* =========================================================
     1. RESET & BASE (Général, Corps, Typographie de base)
 ========================================================= */
@@ -2742,6 +2770,100 @@ body.dark-mode #planningClientSuggestions .pcs-item:active { background: #2a3f5f
   border: 1px solid #eceff5;
   border-radius: 14px;
   padding: 16px 16px 12px;
+}
+
+/* 🧮 Carte "Ce qu'il te reste" (URSSAF + impôts) */
+.ca-net-panel {
+  margin: 4px 0 22px;
+  border: 1px solid #bfe3c9;
+  background: linear-gradient(180deg, #f0fdf4, #ffffff);
+  border-radius: 14px;
+  padding: 16px 18px;
+}
+.ca-net-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-weight: 800;
+  color: #15803d;
+  font-size: 15px;
+  margin-bottom: 12px;
+}
+.ca-net-badge {
+  font-size: 11px;
+  font-weight: 700;
+  color: #64748b;
+  background: #eef2f7;
+  border-radius: 999px;
+  padding: 3px 10px;
+}
+.ca-net-rates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.ca-net-rates label {
+  flex: 1 1 160px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #475569;
+}
+.ca-net-rates input {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 15px;
+  padding: 8px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+}
+.ca-net-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ca-net-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 14px;
+  color: #334155;
+}
+.ca-net-line span:last-child {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.ca-net-total {
+  border-top: 1px solid #d1fae5;
+  margin-top: 4px;
+  padding-top: 8px;
+  font-size: 16px;
+  font-weight: 800;
+  color: #15803d;
+}
+.ca-net-total span:last-child {
+  color: #15803d;
+}
+.ca-net-hint {
+  margin-top: 10px;
+  font-size: 12px;
+  color: #94a3b8;
+  line-height: 1.4;
+}
+body.dark-mode .ca-net-panel {
+  background: #1f2e24;
+  border-color: #2f5540;
+}
+body.dark-mode .ca-net-line { color: #cbd5e1; }
+body.dark-mode .ca-net-rates input {
+  background: #252540;
+  border-color: #3a3a5c;
+  color: #e5e7eb;
 }
 
 .ca-chart-wrapper h4 {

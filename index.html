@@ -11,10 +11,27 @@
 <!-- Firebase -->
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
 
 </head>
 
 <body>
+
+<!-- 🔒 Écran de connexion (sécurité Firestore) -->
+<div id="loginGate" class="login-gate hidden">
+  <div class="login-gate-card">
+    <div class="login-gate-logo">🔒</div>
+    <h2>AquaClim Prestige</h2>
+    <p class="login-gate-text">Connecte-toi avec ton compte Google pour <strong>sécuriser</strong> et <strong>synchroniser</strong> tes données entre tes appareils.</p>
+    <button class="btn btn-primary login-gate-btn" type="button" onclick="signInWithGoogle()">
+      Se connecter avec Google
+    </button>
+    <p class="login-gate-note" id="loginGateNote"></p>
+    <p class="login-gate-sub">Tu peux aussi continuer hors connexion : l'app fonctionne en local, mais sans synchronisation cloud.</p>
+    <button class="btn btn-secondary btn-small" type="button" onclick="_hideLoginGate()">Continuer sans connexion</button>
+  </div>
+</div>
+
 <div class="container">
 
   <!-- EN-TÊTE -->
@@ -2312,6 +2329,29 @@
         <div class="ca-summary-value" id="caSummaryDelta">–</div>
         <div class="ca-summary-sub" id="caSummaryDeltaPct">–</div>
       </div>
+    </div>
+
+    <!-- 🧮 Ce qu'il te reste (URSSAF + impôts estimés) -->
+    <div class="ca-net-panel" id="caNetPanel">
+      <div class="ca-net-head">
+        <span>🧮 Ce qu'il te reste vraiment (estimation)</span>
+        <span class="ca-net-badge">calculé sur le CA encaissé</span>
+      </div>
+      <div class="ca-net-rates">
+        <label>Charges URSSAF (%)
+          <input type="number" id="caUrssafRate" value="21.2" step="0.1" min="0" inputmode="decimal" oninput="renderCAReport()">
+        </label>
+        <label>Impôts estimés (%)
+          <input type="number" id="caImpotRate" value="6" step="0.5" min="0" inputmode="decimal" oninput="renderCAReport()">
+        </label>
+      </div>
+      <div class="ca-net-lines">
+        <div class="ca-net-line"><span>CA encaissé</span><span id="caNetBase">–</span></div>
+        <div class="ca-net-line"><span>− URSSAF à provisionner (est.)</span><span id="caNetUrssaf">–</span></div>
+        <div class="ca-net-line"><span>− Impôts (est.)</span><span id="caNetImpot">–</span></div>
+        <div class="ca-net-line ca-net-total"><span>= Net qui te reste</span><span id="caNetRemaining">–</span></div>
+      </div>
+      <div class="ca-net-hint">💡 Estimation indicative. Ajuste les % selon ta situation (URSSAF micro-BIC services ≈ 21,2 %). Pense à mettre l'URSSAF de côté à chaque encaissement.</div>
     </div>
 
     <!-- Graphique -->
