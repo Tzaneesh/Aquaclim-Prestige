@@ -1336,11 +1336,6 @@ function signInWithGoogle() {
     // 💻 PC (Chrome/Brave…) : popup → la session reste sur TON site (1er domaine)
     //    et « tient » après connexion (la redirection, elle, perd la session
     //    entre github.io et firebaseapp.com).
-    if (typeof isIOS === "function" && isIOS()) {
-      if (note) note.textContent = "Redirection vers Google…";
-      auth.signInWithRedirect(provider).catch((e) => _showSignInError(e));
-      return;
-    }
 
     if (note) note.textContent = "Connexion en cours…";
     auth.signInWithPopup(provider)
