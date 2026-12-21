@@ -1332,11 +1332,9 @@ function signInWithGoogle() {
     const auth = firebase.auth();
     const provider = new firebase.auth.GoogleAuthProvider();
 
-    // 📱 iPhone/iPad (Safari) : le popup est bloqué → redirection.
-    // 💻 PC (Chrome/Brave…) : popup → la session reste sur TON site (1er domaine)
-    //    et « tient » après connexion (la redirection, elle, perd la session
-    //    entre github.io et firebaseapp.com).
-
+    // ✅ Popup pour tous (PC ET iPhone) : la session reste sur ton site, donc elle
+    //    « tient » après connexion. (La redirection perdait la session sur iPhone,
+    //    entre github.io et firebaseapp.com.) Repli redirection si popup bloqué.
     if (note) note.textContent = "Connexion en cours…";
     auth.signInWithPopup(provider)
       .then(() => { if (note) note.textContent = ""; })
@@ -4427,27 +4425,65 @@ function formatEuroCA(v) {
 }
 
 function getCAAvailableYears() {
-  const docs = getAllDocuments().filter((d) => d.type === "facture" && d.date);
-  if (docs.length === 0) {
-    return [new Date().getFullYear()];
-  }
+  const docs = getAllDocuments().filter((d) => d.type === "facture");
+  const nowY = new Date().getFullYear();
   let minYear = 9999;
   let maxYear = 0;
 
   docs.forEach((d) => {
-    const dt = new Date(d.date);
-    const y = dt.getFullYear();
-    if (!isNaN(y)) {
-      if (y < minYear) minYear = y;
-      if (y > maxYear) maxYear = y;
-    }
+    // On regarde émission ET paiement (le CA est par encaissement)
+    [d.date, d.paymentDate].forEach((ds) => {
+      if (!ds) return;
+      const y = new Date(ds).getFullYear();
+      if (!isNaN(y)) {
+        if (y < minYear) minYear = y;
+        if (y > maxYear) maxYear = y;
+      }
+    });
   });
+
+  if (maxYear === 0) return [nowY];
+  // On inclut toujours l'année courante (ex. début d'année sans encore de facture)
+  if (nowY > maxYear) maxYear = nowY;
 
   const years = [];
   for (let y = minYear; y <= maxYear; y++) {
     years.push(y);
   }
   return years;
+}
+
+// ACRE : vrai si le mois (année, index 0-11) tombe dans la période ACRE réglée.
+// Pendant l'ACRE, l'URSSAF est réduite de 50 %.
+function _acreActive(year, monthIdx) {
+  try {
+    if (localStorage.getItem("acreEnabled") !== "1") return false;
+    const s = localStorage.getItem("acreStart"); // ex "2026-04"
+    const e = localStorage.getItem("acreEnd");    // ex "2026-12"
+    if (!s || !e) return false;
+    const sp = s.split("-").map(Number);
+    const ep = e.split("-").map(Number);
+    if (!sp[0] || !sp[1] || !ep[0] || !ep[1]) return false;
+    const cur = year * 12 + monthIdx;
+    const start = sp[0] * 12 + (sp[1] - 1);
+    const end = ep[0] * 12 + (ep[1] - 1);
+    return cur >= start && cur <= end;
+  } catch (e) {
+    return false;
+  }
+}
+
+// Sauvegarde des réglages ACRE depuis l'UI de la carte CA
+function _saveAcreSettings() {
+  try {
+    const en = document.getElementById("caAcreEnabled");
+    const st = document.getElementById("caAcreStart");
+    const en2 = document.getElementById("caAcreEnd");
+    localStorage.setItem("acreEnabled", (en && en.checked) ? "1" : "0");
+    if (st) localStorage.setItem("acreStart", st.value || "");
+    if (en2) localStorage.setItem("acreEnd", en2.value || "");
+  } catch (e) {}
+  if (typeof renderCAReport === "function") renderCAReport();
 }
 
 /**
@@ -4661,40 +4697,63 @@ function renderCAReport() {
     }
   } catch (e) {}
 
-  // ===== 🧮 Ce qu'il te reste : URSSAF + impôts estimés (sur le CA ENCAISSÉ) =====
+  // ===== 🧮 Ce qu'il te reste : URSSAF (ACRE-aware) + impôts estimés =====
+  // Calculé MOIS PAR MOIS (l'ACRE réduit l'URSSAF de 50 % sur sa période).
+  // Les tableaux ci-dessous réutilisent ces montants (colonnes + ligne Total).
+  let _caUrssafByMonth = new Array(12).fill(0);
+  let _caImpotByMonth = new Array(12).fill(0);
+  let _caUrssafTotal = 0;
+  let _caImpotTotal = 0;
+  let _caURate = 21.2;
+  let _caIRate = 6;
   {
     const urssafEl = document.getElementById("caUrssafRate");
     const impotEl = document.getElementById("caImpotRate");
-    if (urssafEl && impotEl) {
-      // Restaure les taux sauvegardés (sauf si l'utilisateur est en train de taper)
-      const savedU = localStorage.getItem("caUrssafRate");
-      const savedI = localStorage.getItem("caImpotRate");
-      if (savedU != null && document.activeElement !== urssafEl) urssafEl.value = savedU;
-      if (savedI != null && document.activeElement !== impotEl) impotEl.value = savedI;
+    const savedU = localStorage.getItem("caUrssafRate");
+    const savedI = localStorage.getItem("caImpotRate");
+    if (urssafEl && savedU != null && document.activeElement !== urssafEl) urssafEl.value = savedU;
+    if (impotEl && savedI != null && document.activeElement !== impotEl) impotEl.value = savedI;
 
-      const base = paidTTC; // CA réellement encaissé = base URSSAF (trésorerie)
-      const uRate = parseFloat(urssafEl.value) || 0;
-      const iRate = parseFloat(impotEl.value) || 0;
+    // Restaure les réglages ACRE dans l'interface
+    try {
+      const acEn = document.getElementById("caAcreEnabled");
+      const acSt = document.getElementById("caAcreStart");
+      const acEnd = document.getElementById("caAcreEnd");
+      if (acEn && document.activeElement !== acEn) acEn.checked = (localStorage.getItem("acreEnabled") === "1");
+      if (acSt && document.activeElement !== acSt && !acSt.value) acSt.value = localStorage.getItem("acreStart") || "";
+      if (acEnd && document.activeElement !== acEnd && !acEnd.value) acEnd.value = localStorage.getItem("acreEnd") || "";
+    } catch (e) {}
 
-      // Mémorise les taux choisis
-      try {
-        localStorage.setItem("caUrssafRate", String(uRate));
-        localStorage.setItem("caImpotRate", String(iRate));
-      } catch (e) {}
+    const base = paidTTC; // CA réellement encaissé = base URSSAF (trésorerie)
+    _caURate = urssafEl ? (parseFloat(urssafEl.value) || 0) : 21.2;
+    _caIRate = impotEl ? (parseFloat(impotEl.value) || 0) : 6;
 
-      const urssaf = base * uRate / 100;
-      const impot = base * iRate / 100;
-      const net = base - urssaf - impot;
+    try {
+      localStorage.setItem("caUrssafRate", String(_caURate));
+      localStorage.setItem("caImpotRate", String(_caIRate));
+    } catch (e) {}
 
-      const _set = (id, val) => {
-        const el = document.getElementById(id);
-        if (el) el.textContent = formatEuroCA(val);
-      };
-      _set("caNetBase", base);
-      _set("caNetUrssaf", urssaf);
-      _set("caNetImpot", impot);
-      _set("caNetRemaining", net);
-    }
+    (report.months || []).forEach((m, idx) => {
+      const paidM = m.paidTTC || 0;
+      // ACRE : -50 % d'URSSAF sur les mois concernés (seulement si une année précise est choisie)
+      const acre = (selectedYear && typeof _acreActive === "function" && _acreActive(selectedYear, idx));
+      const u = paidM * (acre ? _caURate * 0.5 : _caURate) / 100;
+      const i = paidM * _caIRate / 100; // l'impôt n'est pas réduit par l'ACRE
+      _caUrssafByMonth[idx] = u;
+      _caImpotByMonth[idx] = i;
+      _caUrssafTotal += u;
+      _caImpotTotal += i;
+    });
+
+    const net = base - _caUrssafTotal - _caImpotTotal;
+    const _set = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = formatEuroCA(val);
+    };
+    _set("caNetBase", base);
+    _set("caNetUrssaf", _caUrssafTotal);
+    _set("caNetImpot", _caImpotTotal);
+    _set("caNetRemaining", net);
   }
 
   const now = new Date();
@@ -4753,16 +4812,9 @@ function renderCAReport() {
 
     const _isCurYear = (selectedYear == null || selectedYear === now.getFullYear());
 
-    // Taux URSSAF + impôts (mêmes que la carte "Ce qu'il te reste") → colonnes mensuelles.
-    // On lit la mémoire en priorité (le tableau se rend avant la carte).
-    const _uRateSaved = parseFloat(localStorage.getItem("caUrssafRate"));
-    const _uRate = isFinite(_uRateSaved)
-      ? _uRateSaved
-      : (parseFloat(document.getElementById("caUrssafRate")?.value) || 21.2);
-    const _iRateSaved = parseFloat(localStorage.getItem("caImpotRate"));
-    const _iRate = isFinite(_iRateSaved)
-      ? _iRateSaved
-      : (parseFloat(document.getElementById("caImpotRate")?.value) || 6);
+    // Totaux de l'année (pour la ligne TOTAL en bas)
+    let _sumHT = 0, _sumTVA = 0, _sumTotal = 0, _sumPaid = 0, _sumUnpaid = 0;
+    let _sumUrssaf = 0, _sumImpot = 0, _sumNet = 0, _sumPaidCount = 0, _sumUnpaidCount = 0;
 
     report.months.forEach((m, idx) => {
       const tr = document.createElement("tr");
@@ -4779,10 +4831,16 @@ function renderCAReport() {
       const unpaid = m.unpaidTTC;
       const count = m.paidCount + m.unpaidCount;
       const pct = total > 0 ? (paid / total) * 100 : 0;
-      // URSSAF + impôts estimés du mois = sur l'ENCAISSÉ (payé ce mois-là)
-      const urssafMois = paid * _uRate / 100;
-      const impotMois = paid * _iRate / 100;
+      // URSSAF + impôts du mois (déjà calculés ACRE-aware plus haut)
+      const urssafMois = _caUrssafByMonth[idx] || 0;
+      const impotMois = _caImpotByMonth[idx] || 0;
       const netMois = paid - urssafMois - impotMois;
+
+      // cumuls
+      _sumHT += m.totalHT || 0; _sumTVA += m.totalTVA || 0; _sumTotal += total || 0;
+      _sumPaid += paid || 0; _sumUnpaid += unpaid || 0;
+      _sumUrssaf += urssafMois; _sumImpot += impotMois; _sumNet += netMois;
+      _sumPaidCount += m.paidCount || 0; _sumUnpaidCount += m.unpaidCount || 0;
 
       tr.innerHTML =
         `<td>${monthLabel}</td>` +
@@ -4799,6 +4857,24 @@ function renderCAReport() {
 
       tbody.appendChild(tr);
     });
+
+    // ===== Ligne TOTAL (année) =====
+    const _pctT = _sumTotal > 0 ? (_sumPaid / _sumTotal) * 100 : 0;
+    const trT = document.createElement("tr");
+    trT.className = "ca-row--total";
+    trT.innerHTML =
+      `<td><strong>TOTAL</strong></td>` +
+      `<td class="text-right"><strong>${formatEuroCA(_sumHT)}</strong></td>` +
+      `<td class="text-right"><strong>${formatEuroCA(_sumTVA)}</strong></td>` +
+      `<td class="text-right"><strong>${formatEuroCA(_sumTotal)}</strong></td>` +
+      `<td class="text-right"><strong>${formatEuroCA(_sumPaid)}</strong></td>` +
+      `<td class="text-right" style="color:#b45309;"><strong>− ${formatEuroCA(_sumUrssaf)}</strong></td>` +
+      `<td class="text-right" style="color:#b45309;"><strong>− ${formatEuroCA(_sumImpot)}</strong></td>` +
+      `<td class="text-right" style="color:#15803d;"><strong>${formatEuroCA(_sumNet)}</strong></td>` +
+      `<td class="text-right"><strong>${formatEuroCA(_sumUnpaid)}</strong></td>` +
+      `<td class="text-right"><strong>${_sumTotal > 0 ? _pctT.toFixed(1) + " %" : "–"}</strong></td>` +
+      `<td class="text-right"><strong>${_sumPaidCount + _sumUnpaidCount} (${_sumPaidCount} / ${_sumUnpaidCount})</strong></td>`;
+    tbody.appendChild(trT);
   }
 
   // ===== Graphique barres =====
@@ -7943,6 +8019,43 @@ function loadYearFilter() {
   if (monthContainer) {
     monthContainer.classList.toggle("hidden", currentListType !== "facture");
   }
+
+  // L'option de tri "Date de paiement" n'a de sens que pour les factures
+  const _payOpt = document.querySelector('#sortDocumentsBy option[value="payment_desc"]');
+  if (_payOpt) _payOpt.hidden = (currentListType !== "facture");
+  const _sortSel = document.getElementById("sortDocumentsBy");
+  if (_sortSel && currentListType !== "facture" && _sortSel.value === "payment_desc") {
+    _sortSel.value = "date_desc";
+  }
+
+  // 📱 Bouton flottant "+" : couleur + libellé selon le type de liste
+  const _fab = document.getElementById("listFab");
+  if (_fab) {
+    _fab.classList.toggle("list-fab--facture", currentListType === "facture");
+    _fab.title =
+      currentListType === "facture" ? "Nouvelle facture"
+      : currentListType === "contrat" ? "Nouveau contrat"
+      : "Nouveau devis";
+  }
+}
+
+// 📱 Affiche/masque les actions secondaires du formulaire (menu "⋯ Plus")
+function toggleFormMore() {
+  const open = document.body.classList.toggle("form-more-open");
+  document.querySelectorAll(".action-more-btn").forEach((b) => {
+    b.textContent = open ? "⋯ Moins" : "⋯ Plus";
+  });
+}
+
+// 📱 Crée un nouveau document selon la liste affichée (bouton "+" flottant mobile)
+function createFromCurrentList() {
+  if (currentListType === "contrat") {
+    if (typeof newContract === "function") newContract();
+  } else if (currentListType === "facture") {
+    newDocument("facture");
+  } else {
+    newDocument("devis");
+  }
 }
 // ================== TVA & TYPE DOCUMENT ==================
 
@@ -9271,8 +9384,9 @@ function _updateStickyTotal(amountText) {
     bar = document.createElement("div");
     bar.id = "formStickyTotal";
     bar.innerHTML =
-      `<span class="fst-label">Total à payer</span>` +
-      `<span class="fst-amount">0,00 €</span>`;
+      `<span class="fst-total-wrap"><span class="fst-label">Total à payer</span>` +
+      `<span class="fst-amount">0,00 €</span></span>` +
+      `<button type="button" class="fst-save no-print" onclick="saveDocument()">💾 Enregistrer</button>`;
     document.body.appendChild(bar);
   }
   const amtEl = bar.querySelector(".fst-amount");
@@ -11833,7 +11947,11 @@ function loadDocumentsList() {
 
   // 🔽 Tri : date ou numéro selon le select
   const sortSel = document.getElementById("sortDocumentsBy");
-  const sortMode = sortSel ? sortSel.value : "payment_desc";
+  let sortMode = sortSel ? sortSel.value : "payment_desc";
+  // Le tri "Date de paiement" n'a de sens que pour les factures → repli devis/contrats
+  if (currentListType !== "facture" && sortMode === "payment_desc") {
+    sortMode = "date_desc";
+  }
 
   filtered.sort((a, b) => {
     // 🔴 FACTURES : les impayées en haut (ça saute aux yeux) —

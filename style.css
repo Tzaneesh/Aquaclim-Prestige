@@ -2870,6 +2870,54 @@ body.dark-mode #planningClientSuggestions .pcs-item:active { background: #2a3f5f
   color: #94a3b8;
   line-height: 1.4;
 }
+
+/* ACRE (réduction URSSAF) */
+.ca-net-acre {
+  margin: 0 0 12px;
+  padding: 9px 11px;
+  background: #fff7ed;
+  border: 1px dashed #fdba74;
+  border-radius: 10px;
+}
+.ca-acre-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #9a3412;
+  cursor: pointer;
+}
+.ca-acre-period {
+  display: flex;
+  gap: 14px;
+  margin-top: 9px;
+  flex-wrap: wrap;
+}
+.ca-acre-period label {
+  font-size: 12.5px;
+  color: #78716c;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ca-acre-period input {
+  font-size: 13px;
+  padding: 5px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+}
+
+/* Ligne TOTAL du tableau mensuel */
+.ca-row--total td {
+  border-top: 2px solid #cbd5e1;
+  background: #f8fafc;
+  font-size: 13px;
+}
+body.dark-mode .ca-row--total td {
+  background: #1f2937;
+  border-top-color: #3a3a5c;
+}
 body.dark-mode .ca-net-panel {
   background: #1f2e24;
   border-color: #2f5540;
@@ -5870,7 +5918,7 @@ body.dark-mode .toast {
     left: 50%;
     bottom: 16px;
     transform: translateX(-50%);
-    z-index: 9000;
+    z-index: 10000;
     display: none;
     align-items: center;
     gap: 14px;
@@ -5880,11 +5928,24 @@ body.dark-mode .toast {
     border-radius: 14px;
     box-shadow: 0 8px 26px rgba(29,78,216,0.4);
     font-weight: 700;
-    pointer-events: none;
+    pointer-events: auto;
 }
 #formStickyTotal.visible { display: flex; }
+#formStickyTotal .fst-total-wrap { display: flex; flex-direction: column; line-height: 1.1; }
 #formStickyTotal .fst-label { font-size: 12px; opacity: 0.85; font-weight: 600; }
 #formStickyTotal .fst-amount { font-size: 19px; }
+#formStickyTotal .fst-save {
+    background: #16a34a;
+    color: #fff;
+    border: none;
+    padding: 10px 16px;
+    border-radius: 10px;
+    font-weight: 700;
+    font-size: 14px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+#formStickyTotal .fst-save:active { transform: scale(0.96); }
 body.dark-mode #formStickyTotal { background: #2563eb; }
 
 /* ═══════════════════════════════════════════════
@@ -6003,7 +6064,14 @@ body.dark-mode .empty-state .empty-title { color: #e2e8f0; }
     }
 
     /* Total collant un peu plus compact */
-    #formStickyTotal { padding: 9px 16px; bottom: calc(72px + env(safe-area-inset-bottom, 0px)); }
+    #formStickyTotal {
+        left: 12px;
+        right: 12px;
+        transform: none;
+        justify-content: space-between;
+        padding: 9px 12px;
+        bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+    }
     #formStickyTotal .fst-amount { font-size: 17px; }
 
     /* 📱 Tableaux larges : scroll horizontal FLUIDE (plus de colonnes coupées) */
@@ -6034,3 +6102,95 @@ body.dark-mode .empty-state .empty-title { color: #e2e8f0; }
         -webkit-overflow-scrolling: touch;
     }
 }
+
+/* =====================================================================
+   📱 ERGONOMIE IPHONE — LOT 1 (≤ 600px uniquement ; le PC ne bouge pas)
+   ===================================================================== */
+@media (max-width: 600px) {
+
+  /* ---- En-tête : bouton thème compact et rond + horloge compacte ---- */
+  #darkModeBtn {
+    width: 40px !important;
+    min-width: 40px !important;
+    height: 40px !important;
+    padding: 0 !important;
+    margin-left: 8px !important;
+    flex: 0 0 auto !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    border-radius: 50% !important;
+    font-size: 1.15rem !important;
+  }
+  .header-clock-time { font-size: 20px; letter-spacing: 1px; }
+  .header-clock-date { font-size: 10.5px; }
+
+  /* ---- Accueil : cartes plus denses (moins de scroll) ---- */
+  .dashboard-title { font-size: 21px; margin: 10px 0 12px; }
+  .dashboard-grid { gap: 12px; }
+  .dash-card { padding: 14px; }
+  .dash-card-header { margin-bottom: 6px !important; }
+  .dash-card-header,
+  .dash-card h2, .dash-card h3 { font-size: 17px !important; }
+  .dash-card p { font-size: 12.5px; margin: 2px 0; line-height: 1.35; }
+  .dash-card .btn { padding: 9px; font-size: 14px; margin-top: 8px; }
+
+  /* ---- Planning : vue liste, cartes des jours en PLEINE largeur ---- */
+  .planning-layout { flex-direction: column !important; }
+  .planning-main {
+    width: 100% !important;
+    flex: 1 1 100% !important;
+    max-width: 100% !important;
+  }
+  .planning-grid {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 7px !important;
+  }
+  .day-column { width: 100% !important; max-width: 100% !important; }
+  .planning-sidebar {
+    width: 100% !important;
+    flex: none !important;
+    max-width: 100% !important;
+  }
+
+  /* ---- Bouton "+" flottant : remplace les 3 gros boutons "Nouveau…" ---- */
+  #listView > .actions { display: none !important; }
+  .list-fab {
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+    position: fixed;
+    right: 16px;
+    bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+    width: 58px;
+    height: 58px;
+    border-radius: 50%;
+    background: #2563eb;
+    color: #fff;
+    font-size: 34px;
+    font-weight: 300;
+    line-height: 1;
+    border: none;
+    box-shadow: 0 6px 18px rgba(37, 99, 235, 0.45);
+    z-index: 9500;
+  }
+  .list-fab.list-fab--facture {
+    background: #16a34a;
+    box-shadow: 0 6px 18px rgba(22, 163, 74, 0.45);
+  }
+  .list-fab:active { transform: scale(0.94); }
+
+  /* ---- Menu "⋯ Plus" : range les actions secondaires du formulaire ---- */
+  .action-more-btn { display: inline-block !important; }
+  #formView .actions .action-secondary,
+  #contractView .actions .action-secondary { display: none !important; }
+  body.form-more-open #formView .actions .action-secondary,
+  body.form-more-open #contractView .actions .action-secondary { display: block !important; }
+}
+
+/* Le bouton "+" flottant et le menu "⋯ Plus" sont masqués sur PC
+   (toutes les actions restent visibles) */
+.list-fab { display: none; }
+.action-more-btn { display: none; }
+

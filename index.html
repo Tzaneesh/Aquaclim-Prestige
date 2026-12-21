@@ -1001,6 +1001,9 @@
 
 </div>
 
+<!-- 📱 Bouton flottant "+" (mobile) : crée le bon type selon la liste -->
+<button id="listFab" class="list-fab no-print" type="button" onclick="createFromCurrentList()" aria-label="Nouveau" title="Nouveau">+</button>
+
 
     <!-- PANEL TARIFS -->
     <div id="tarifsPanel" class="card no-print hidden">
@@ -1197,8 +1200,9 @@
     <div class="actions no-print">
       <button class="btn btn-secondary" onclick="backToList()">← Retour</button>
       <button class="btn action-button" onclick="saveDocument()">💾 Enregistrer</button>
-      <button class="btn action-button" onclick="openPrintable()">🖨️ Imprimer</button>
-      <button class="btn action-button" onclick="duplicateCurrent()">🧾 Dupliquer</button>
+      <button class="btn btn-secondary action-more-btn no-print" type="button" onclick="toggleFormMore(this)">⋯ Plus</button>
+      <button class="btn action-button action-secondary" onclick="openPrintable()">🖨️ Imprimer</button>
+      <button class="btn action-button action-secondary" onclick="duplicateCurrent()">🧾 Dupliquer</button>
       <button id="transformButton" class="btn btn-success js-transform-invoice" style="display:none;" onclick="transformToInvoice()">🔁 Facture</button>
       <button class="btn action-button js-transform-devis" style="display:none;" onclick="transformToDevis()">🔁 En devis</button>
 <button class="btn action-button js-rapport-btn" onclick="onGenerateRapportFromCurrent()">
@@ -1207,10 +1211,10 @@
 
 
   <button id="contractFromDevisButton" class="btn action-button js-contract-from-devis" style="display:none;" onclick="createContractFromDevis()">📘 Contrat</button>
-<button class="btn action-button" type="button" onclick="openSendPopup()">📤 Envoyer au client</button>
+<button class="btn action-button action-secondary" type="button" onclick="openSendPopup()">📤 Envoyer au client</button>
 <button class="btn action-button facturx-btn" type="button" style="display:none;" onclick="exportFacturX()">🧾 Factur-X (XML)</button>
 
-      <button class="btn btn-danger" onclick="deleteCurrent()">🗑️ Supprimer</button>
+      <button class="btn btn-danger action-secondary" onclick="deleteCurrent()">🗑️ Supprimer</button>
     </div>
 
     <div class="card">
@@ -1614,8 +1618,9 @@
     <div class="actions no-print">
       <button class="btn btn-secondary" onclick="backToList()">← Retour</button>
       <button class="btn action-button" onclick="saveDocument()">💾 Enregistrer</button>
-      <button class="btn action-button" onclick="openPrintable()">🖨️ Imprimer</button>
-      <button class="btn action-button" onclick="duplicateCurrent()">🧾 Dupliquer</button>
+      <button class="btn btn-secondary action-more-btn no-print" type="button" onclick="toggleFormMore(this)">⋯ Plus</button>
+      <button class="btn action-button action-secondary" onclick="openPrintable()">🖨️ Imprimer</button>
+      <button class="btn action-button action-secondary" onclick="duplicateCurrent()">🧾 Dupliquer</button>
       <button id="transformButton" class="btn btn-success js-transform-invoice" style="display:none;" onclick="transformToInvoice()">🔁 Facture</button>
       <button class="btn action-button js-transform-devis" style="display:none;" onclick="transformToDevis()">🔁 En devis</button>
 <button class="btn action-button js-rapport-btn" onclick="onGenerateRapportFromCurrent()">
@@ -1624,10 +1629,10 @@
 
 
   <button id="contractFromDevisButton" class="btn action-button js-contract-from-devis" style="display:none;" onclick="createContractFromDevis()">📘 Contrat</button>
-<button class="btn action-button" type="button" onclick="openSendPopup()">📤 Envoyer au client</button>
+<button class="btn action-button action-secondary" type="button" onclick="openSendPopup()">📤 Envoyer au client</button>
 <button class="btn action-button facturx-btn" type="button" style="display:none;" onclick="exportFacturX()">🧾 Factur-X (XML)</button>
 
-      <button class="btn btn-danger" onclick="deleteCurrent()">🗑️ Supprimer</button>
+      <button class="btn btn-danger action-secondary" onclick="deleteCurrent()">🗑️ Supprimer</button>
     </div>
 
   </section>
@@ -2348,6 +2353,19 @@
           <input type="number" id="caImpotRate" value="6" step="0.5" min="0" inputmode="decimal" oninput="renderCAReport()">
         </label>
       </div>
+
+      <!-- ACRE : réduction de 50 % de l'URSSAF sur une période -->
+      <div class="ca-net-acre">
+        <label class="ca-acre-toggle">
+          <input type="checkbox" id="caAcreEnabled" onchange="_saveAcreSettings()">
+          <span>🎁 ACRE : −50 % d'URSSAF sur la période</span>
+        </label>
+        <div class="ca-acre-period">
+          <label>Du <input type="month" id="caAcreStart" onchange="_saveAcreSettings()"></label>
+          <label>au <input type="month" id="caAcreEnd" onchange="_saveAcreSettings()"></label>
+        </div>
+      </div>
+
       <div class="ca-net-lines">
         <div class="ca-net-line"><span>CA encaissé</span><span id="caNetBase">–</span></div>
         <div class="ca-net-line"><span>− URSSAF à provisionner (est.)</span><span id="caNetUrssaf">–</span></div>
@@ -2702,7 +2720,7 @@
     var s = String(now.getSeconds()).padStart(2, "0");
     var timeEl = document.getElementById("headerClockTime");
     var dateEl = document.getElementById("headerClockDate");
-    if (timeEl) timeEl.textContent = h + ":" + m + ":" + s;
+    if (timeEl) timeEl.textContent = h + ":" + m;
     if (dateEl) dateEl.textContent = JOURS[now.getDay()] + " " + now.getDate() + " " + MOIS[now.getMonth()] + " " + now.getFullYear();
   }
 
