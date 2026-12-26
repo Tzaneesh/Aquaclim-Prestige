@@ -15939,7 +15939,9 @@ function generateFacturXXML(doc) {
   const dateISO = (doc.date || "").slice(0, 10).replace(/-/g, ""); // YYYYMMDD (format 102)
   const ht  = Number(doc.subtotal || 0);
   const tva = Number(doc.tvaAmount || 0);
-  const ttc = Number(doc.totalTTC || (ht + tva));
+  const remise = _round2(doc.discountAmount);
+  const base = _round2(_round2(ht) - remise); // HT après remise
+  const ttc = Number(doc.totalTTC || (base + tva));
   const rate = Number(doc.tvaRate || 0);
 
   // Catégorie TVA : franchise en base (0 %) = "E" (exonéré) ; sinon "S" (taux normal)
@@ -16059,13 +16061,24 @@ function generateFacturXXML(doc) {
         <ram:CalculatedAmount>${_fxNum(tva)}</ram:CalculatedAmount>
         <ram:TypeCode>VAT</ram:TypeCode>
         ${exemptReason ? `<ram:ExemptionReason>${_fxEsc(exemptReason)}</ram:ExemptionReason>` : ""}
-        <ram:BasisAmount>${_fxNum(ht)}</ram:BasisAmount>
+        <ram:BasisAmount>${_fxNum(base)}</ram:BasisAmount>
         <ram:CategoryCode>${taxCat}</ram:CategoryCode>
         <ram:RateApplicablePercent>${_fxNum(rate)}</ram:RateApplicablePercent>
-      </ram:ApplicableTradeTax>
+      </ram:ApplicableTradeTax>${remise ? `
+      <ram:SpecifiedTradeAllowanceCharge>
+        <ram:ChargeIndicator><udt:Indicator>false</udt:Indicator></ram:ChargeIndicator>
+        <ram:ActualAmount>${_fxNum(remise)}</ram:ActualAmount>
+        <ram:Reason>Remise</ram:Reason>
+        <ram:CategoryTradeTax>
+          <ram:TypeCode>VAT</ram:TypeCode>
+          <ram:CategoryCode>${taxCat}</ram:CategoryCode>
+          <ram:RateApplicablePercent>${_fxNum(rate)}</ram:RateApplicablePercent>
+        </ram:CategoryTradeTax>
+      </ram:SpecifiedTradeAllowanceCharge>` : ""}
       <ram:SpecifiedTradeSettlementHeaderMonetarySummation>
-        <ram:LineTotalAmount>${_fxNum(ht)}</ram:LineTotalAmount>
-        <ram:TaxBasisTotalAmount>${_fxNum(ht)}</ram:TaxBasisTotalAmount>
+        <ram:LineTotalAmount>${_fxNum(ht)}</ram:LineTotalAmount>${remise ? `
+        <ram:AllowanceTotalAmount>${_fxNum(remise)}</ram:AllowanceTotalAmount>` : ""}
+        <ram:TaxBasisTotalAmount>${_fxNum(base)}</ram:TaxBasisTotalAmount>
         <ram:TaxTotalAmount currencyID="EUR">${_fxNum(tva)}</ram:TaxTotalAmount>
         <ram:GrandTotalAmount>${_fxNum(ttc)}</ram:GrandTotalAmount>
         <ram:DuePayableAmount>${_fxNum(ttc)}</ram:DuePayableAmount>
