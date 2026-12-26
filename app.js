@@ -1591,6 +1591,8 @@ db.collection("config").doc("companySettings").onSnapshot((doc) => {
   // 🔄 📦 Matériel à commander synchronisé entre appareils
   try { syncMaterielFromCloud(data, doc.metadata.fromCache); }
   catch (e) { console.error("Matériel : lecture cloud impossible", e); }
+  try { syncCloudMaps(data, doc.metadata.fromCache); }
+  catch (e) { console.error("Suivis : lecture cloud impossible", e); }
 
   applyCompanySettingsToUI(data);
   fillCompanySettingsForm();
@@ -2237,13 +2239,10 @@ function openClientSheet(name) {
   const contratsAll = _getContractsByClientName(n);
 
   const factures = docsAll.filter((d) => d.type === "facture");
-  const impayees = factures.filter((f) => !f.paid);
+  const impayees = factures.filter(isUnpaidInvoice);
 
   const caTTC = factures.reduce((sum, f) => sum + Number(f.totalTTC || 0), 0);
-  const impayesTTC = impayees.reduce(
-    (sum, f) => sum + Number(f.totalTTC || 0),
-    0,
-  );
+  const impayesTTC = impayees.reduce((sum, f) => sum + invoiceDue(f), 0);
 
   const lastFactures = [...factures]
     .sort((a, b) => {
@@ -2375,7 +2374,7 @@ const poolStats = _getClientPoolPassageStats(contratsAll, n);
           <div style="display:flex; flex-direction:column; gap:8px;">
             ${lastFactures
               .map((f) => {
-                const isPaid = !!f.paid;
+                const isPaid = !isUnpaidInvoice(f);
                 const delai =
                   typeof DELAI_REGLEMENT_JOURS !== "undefined"
                     ? DELAI_REGLEMENT_JOURS
@@ -2397,7 +2396,7 @@ const poolStats = _getClientPoolPassageStats(contratsAll, n);
                     </div>
 
                     <div style="font-size:12px; margin-top:3px; font-weight:700; color:${statusColor};">
-                      ${_fmtDateFRSafe(f.date)} • ${isPaid ? "✔ payée" : "✖ impayée"}
+                      ${_fmtDateFRSafe(f.date)} • ${f.isAvoir ? "avoir" : isInvoiceCancelled(f) ? "annulée par avoir" : isPaid ? "✔ payée" : "✖ impayée"}
                       ${
                         !isPaid && lateMonths > 0
                           ? `
@@ -4729,7 +4728,11 @@ function syncMaterielFromCloud(data, fromCache) {
     _pushMateriel(newer, !!legacy);
   } else if (db) {
     db.collection("config").doc("companySettings").get({ source: "server" })
-      .then((d) => { if (d.exists) syncMaterielFromCloud(d.data(), false); })
+      .then((d) => {
+        if (!d.exists) return;
+        syncMaterielFromCloud(d.data(), false);
+        syncCloudMaps(d.data(), false);
+      })
       .catch(() => {}); // hors ligne : la prochaine synchro s'en charge
   }
   _refreshMaterielUI();
@@ -5164,6 +5167,11 @@ function _isGoodsLine(p) {
 function splitInvoiceUrssaf(d) {
   const net = Math.round(((Number(d.totalTTC) || 0) - (Number(d.tvaAmount) || 0)) * 100) / 100;
   if (localStorage.getItem("urssafSplit") === "0") return { goods: 0, services: net };
+  // Avoir, acompte, ou solde après acompte : même proportion que le document d'origine
+  if (typeof d.goodsShare === "number" || (d.prestations || []).some((p) => p && p.kind === "acompte_deduit")) {
+    const part = Math.round(net * _goodsShare(d) * 100) / 100;
+    return { goods: part, services: Math.round((net - part) * 100) / 100 };
+  }
   const raw = (d.prestations || [])
     .filter(_isGoodsLine)
     .reduce((s, p) => s + (Number(p.total) || 0), 0);
@@ -5218,7 +5226,7 @@ function computeUrssafPeriod(start, step) {
     const s = splitInvoiceUrssaf(d);
     res.goods += s.goods;
     res.services += s.services;
-    res.count += 1;
+    if (!d.isAvoir) res.count += 1;
     const acre = _acreActive(y, m - 1);
     addBase(rateG, acre, s.goods);
     addBase(rateS, acre, s.services);
@@ -5262,6 +5270,7 @@ function renderUrssafPanel() {
   const goods = Math.round(r.goods);
   const services = Math.round(r.services);
   const dueFr = due.toLocaleDateString("fr-FR");
+  const declared = !!getCloudMapEntry("urssafDeclared", _urssafKey(_urssafPeriod, step));
 
   document.getElementById("urssafFreq").value = step === 1 ? "mois" : "trimestre";
   document.getElementById("urssafSplit").checked = split;
@@ -5276,7 +5285,8 @@ function renderUrssafPanel() {
   box.innerHTML =
     `<div class="urssaf-due">${running
       ? `Période pas terminée : ces montants peuvent encore changer. À déclarer avant le ${dueFr}.`
-      : today <= due ? `À déclarer avant le ${dueFr}.` : `Date limite passée (${dueFr}).`}</div>` +
+      : declared ? "" : today <= due ? `À déclarer avant le ${dueFr}.` : `Date limite passée (${dueFr}).`}</div>` +
+    _urssafDeclaredHtml(_urssafPeriod, step, running) +
     (split ? row("Ventes de marchandises", "Produits et fournitures", goods) : "") +
     row("Prestations de services", "Main-d'œuvre, entretien, dépannage, déplacement (artisanal / commercial)", services) +
     `<div class="urssaf-total"><span>Total encaissé (${r.count} facture${r.count > 1 ? "s" : ""})</span><span>${formatEuroCA(r.goods + r.services)}</span></div>
@@ -5301,6 +5311,731 @@ function copyUrssafAmount(value) {
   const fail = () => showToast("Copie impossible, recopie : " + value, "error");
   if (!navigator.clipboard) return fail();
   navigator.clipboard.writeText(String(value)).then(() => showToast(value + " copié"), fail);
+}
+
+// ======================= 🔄 PETITS SUIVIS SYNCHRONISÉS =======================
+// Rangés dans config/companySettings, une entrée par clé ; la plus récente gagne.
+const CLOUD_MAPS = ["urssafDeclared", "climRemind"];
+
+function _getCloudMapRaw(name) {
+  try { return JSON.parse(localStorage.getItem("cloudMap_" + name) || "{}") || {}; }
+  catch (e) { return {}; }
+}
+
+function getCloudMapEntry(name, key) {
+  const e = _getCloudMapRaw(name)[key];
+  return e && !e.deleted ? e : null;
+}
+
+function _pushCloudMap(name, entries) {
+  if (!db || !Object.keys(entries).length) return;
+  db.collection("config").doc("companySettings").set({ [name]: entries }, { merge: true }).catch((e) => {
+    console.error(name + " : synchro impossible", e);
+    showToast("Gardé sur cet appareil, mais non synchronisé", "warning", 4000);
+  });
+}
+
+function saveCloudMapEntries(name, entries) {
+  const all = _getCloudMapRaw(name);
+  const changed = {};
+  Object.keys(entries).forEach((k) => {
+    changed[k] = {
+      ...entries[k],
+      updatedAt: Math.max(Date.now(), ((all[k] && all[k].updatedAt) || 0) + 1),
+    };
+  });
+  localStorage.setItem("cloudMap_" + name, JSON.stringify({ ...all, ...changed }));
+  _pushCloudMap(name, changed);
+  _refreshCloudMapUI();
+}
+
+function syncCloudMaps(data, fromCache) {
+  CLOUD_MAPS.forEach((name) => {
+    const cloud = (data && data[name]) || {};
+    const all = _getCloudMapRaw(name);
+    Object.keys(cloud).forEach((k) => {
+      if (!all[k] || (cloud[k].updatedAt || 0) >= (all[k].updatedAt || 0)) all[k] = cloud[k];
+    });
+    localStorage.setItem("cloudMap_" + name, JSON.stringify(all));
+    if (fromCache) return;
+    const newer = {};
+    Object.keys(all).forEach((k) => {
+      if (!cloud[k] || (all[k].updatedAt || 0) > (cloud[k].updatedAt || 0)) newer[k] = all[k];
+    });
+    _pushCloudMap(name, newer);
+  });
+  _refreshCloudMapUI();
+}
+
+function _refreshCloudMapUI() {
+  renderHomeReminders();
+  const overlay = document.getElementById("caReportOverlay");
+  if (overlay && !overlay.classList.contains("hidden")) renderUrssafPanel();
+}
+
+// ======================= ✓ DÉCLARATIONS URSSAF FAITES =======================
+function _urssafKey(start, step) {
+  const ym = `${Math.floor(start / 12)}-${String((start % 12) + 1).padStart(2, "0")}`;
+  return step === 3 ? ym + "-T" : ym;
+}
+
+// Écart entre ce qui a été déclaré et ce que l'appli compte aujourd'hui (euros entiers)
+function _urssafDiff(start, step) {
+  const e = getCloudMapEntry("urssafDeclared", _urssafKey(start, step));
+  if (!e) return null;
+  const r = computeUrssafPeriod(start, step);
+  const goods = Math.round(r.goods);
+  const services = Math.round(r.services);
+  if (goods === e.goods && services === e.services) return null;
+  if (goods === e.okGoods && services === e.okServices) return null; // écart déjà accepté
+  return { goods, services, entry: e };
+}
+
+function _urssafDeclaredHtml(start, step, running) {
+  const e = getCloudMapEntry("urssafDeclared", _urssafKey(start, step));
+  if (!e) {
+    const none = !Object.values(_getCloudMapRaw("urssafDeclared")).some((x) => !x.deleted);
+    return (running ? "" : `<button type="button" class="btn btn-primary urssaf-declare" onclick="openUrssafDeclare()">✓ J'ai déclaré ce ${step === 1 ? "mois" : "trimestre"}</button>`) +
+      (none ? `<label class="urssaf-import">Reprendre mes anciennes déclarations depuis un fichier
+        <input type="file" accept=".json,application/json" onchange="importUrssafDeclared(this)"></label>` : "");
+  }
+  const diff = _urssafDiff(start, step);
+  return `<div class="urssaf-done"><strong>✓ Déclaré${e.date ? " le " + _fmtDateFRSafe(e.date) : ""}</strong>
+      <span>Ventes ${e.goods.toLocaleString("fr-FR")} € · Prestations ${e.services.toLocaleString("fr-FR")} €</span>
+      <button type="button" class="mat-mini" onclick="openUrssafDeclare()">Modifier</button></div>` +
+    (diff ? `<div class="urssaf-diff"><strong>L'appli compte autre chose maintenant.</strong>
+      Ventes ${diff.goods.toLocaleString("fr-FR")} € · Prestations ${diff.services.toLocaleString("fr-FR")} €.
+      Une facture de cette période a peut-être changé depuis. Si l'appli a raison, corrige ta déclaration sur le site de l'Urssaf.
+      <div><button type="button" class="mat-mini" onclick="acceptUrssafDiff()">C'est normal, ne plus le signaler</button></div></div>` : "");
+}
+
+function openUrssafDeclare() {
+  const step = _urssafStep();
+  const e = getCloudMapEntry("urssafDeclared", _urssafKey(_urssafPeriod, step));
+  const r = computeUrssafPeriod(_urssafPeriod, step);
+  _openMaterielDialog(`
+    <h3>Déclaration ${escapeHtml(_urssafPeriodLabel(_urssafPeriod, step))}</h3>
+    <p class="mat-dialog-sub">Note ici ce que tu as vraiment envoyé à l'Urssaf.</p>
+    <label for="udGoods">Ventes de marchandises (€)</label>
+    <input type="number" id="udGoods" min="0" step="1" inputmode="numeric" value="${e ? e.goods : Math.max(0, Math.round(r.goods))}">
+    <label for="udServices">Prestations de services (€)</label>
+    <input type="number" id="udServices" min="0" step="1" inputmode="numeric" value="${e ? e.services : Math.max(0, Math.round(r.services))}">
+    <label for="udDate">Déclaré le</label>
+    <input type="date" id="udDate" value="${escapeHtml(e ? e.date || "" : todayISO())}">
+    <div class="mat-dialog-actions">
+      <button type="button" class="btn btn-primary" onclick="saveUrssafDeclare()">Enregistrer</button>
+      <button type="button" class="btn btn-secondary" onclick="closeMaterielDialog()">Annuler</button>
+      ${e ? `<button type="button" class="mat-link-danger" onclick="deleteUrssafDeclare()">Finalement, pas encore déclaré</button>` : ""}
+    </div>`);
+}
+
+function saveUrssafDeclare() {
+  const val = (id) => Math.max(0, Math.round(Number(document.getElementById(id).value) || 0));
+  const entry = { goods: val("udGoods"), services: val("udServices"), date: document.getElementById("udDate").value };
+  closeMaterielDialog();
+  saveCloudMapEntries("urssafDeclared", { [_urssafKey(_urssafPeriod, _urssafStep())]: entry });
+  showToast("Déclaration notée", "success");
+}
+
+function deleteUrssafDeclare() {
+  closeMaterielDialog();
+  saveCloudMapEntries("urssafDeclared", { [_urssafKey(_urssafPeriod, _urssafStep())]: { deleted: true } });
+}
+
+function acceptUrssafDiff() {
+  const step = _urssafStep();
+  const d = _urssafDiff(_urssafPeriod, step);
+  if (!d) return;
+  saveCloudMapEntries("urssafDeclared", {
+    [_urssafKey(_urssafPeriod, step)]: { ...d.entry, okGoods: d.goods, okServices: d.services },
+  });
+}
+
+// Fichier : [{ "mois": "2026-03", "ventes": 0, "prestations": 130, "date": "" }, …]
+async function importUrssafDeclared(input) {
+  try {
+    const rows = JSON.parse(await input.files[0].text());
+    const entries = {};
+    rows.forEach((r) => {
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(r.mois)) throw new Error("mois illisible : " + r.mois);
+      entries[r.mois] = {
+        goods: Math.round(Number(r.ventes) || 0),
+        services: Math.round(Number(r.prestations) || 0),
+        date: r.date || "",
+      };
+    });
+    saveCloudMapEntries("urssafDeclared", entries);
+    showToast(`${rows.length} déclarations reprises`, "success");
+  } catch (e) {
+    console.error("Import des déclarations :", e);
+    showToast("Fichier de déclarations illisible", "error", 5000);
+  }
+}
+
+// Ce qu'il faut signaler sur l'accueil : périodes à déclarer, puis écarts
+function _urssafAlerts() {
+  const step = _urssafStep();
+  const now = new Date();
+  const cur = now.getFullYear() * 12 + now.getMonth();
+  const last = cur - (cur % step) - step; // dernière période terminée
+  const known = Object.entries(_getCloudMapRaw("urssafDeclared"))
+    .filter(([k, e]) => !e.deleted && k.endsWith("-T") === (step === 3))
+    .map(([k]) => Number(k.slice(0, 4)) * 12 + Number(k.slice(5, 7)) - 1);
+  const alerts = [];
+  for (let p = known.length ? Math.min(last, ...known) : last; p <= last; p += step) {
+    if (!known.includes(p)) alerts.push({ type: "due", start: p, step });
+  }
+  known.sort((a, b) => a - b).forEach((p) => {
+    if (_urssafDiff(p, step)) alerts.push({ type: "diff", start: p, step });
+  });
+  return alerts;
+}
+
+function openUrssafPeriod(start) {
+  _urssafPeriod = start;
+  openCAReport();
+  setTimeout(() => {
+    const panel = document.querySelector(".urssaf-panel");
+    if (panel) panel.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, 200);
+}
+
+function _urssafHomeHtml() {
+  const alerts = _urssafAlerts();
+  if (!alerts.length) return "";
+  const today = todayISO();
+  return `<div class="pro-block home-reminder home-reminder--urssaf">
+    <div class="pro-block-head">🧾 Urssaf</div>
+    ${alerts.map((a) => {
+      const label = _urssafPeriodLabel(a.start, a.step);
+      if (a.type === "diff") {
+        return `<div class="hr-row"><div><strong>${label} : ta déclaration ne correspond plus</strong>
+          <small>Le montant dans l'appli est différent de ce que tu as envoyé.</small></div>
+          <button type="button" class="mat-mini" onclick="openUrssafPeriod(${a.start})">Vérifier</button></div>`;
+      }
+      const due = _urssafDueDate(a.start, a.step);
+      const late = formatDateYMD(due) < today;
+      const r = computeUrssafPeriod(a.start, a.step);
+      return `<div class="hr-row"><div><strong>${label} : à déclarer</strong>
+        <small class="${late ? "hr-late" : ""}">${late ? "Date limite dépassée" : "Avant le"} ${late ? "(" : ""}${due.toLocaleDateString("fr-FR")}${late ? ")" : ""} · environ ${formatEuroCA(r.contrib)} de cotisations</small></div>
+        <button type="button" class="mat-mini" onclick="openUrssafPeriod(${a.start})">Ouvrir</button></div>`;
+    }).join("")}</div>`;
+}
+
+// ======================= ❄️ RELANCE DES ENTRETIENS CLIM ANNUELS =======================
+let _climRemindAll = false;
+
+// Dernier entretien clim facturé, par client et par lieu, hors contrats clim en cours
+function computeClimReminders() {
+  const today = todayISO();
+  const last = new Map();
+  getAllDocuments().forEach((d) => {
+    if (!d || d.type !== "facture" || d.isAvoir || d.isAcompte || isInvoiceCancelled(d)) return;
+    const lines = (d.prestations || []).filter((p) => p && p.kind === "entretien_clim");
+    if (!lines.length) return;
+    const name = getClientText(d.client).trim();
+    if (!name) return;
+    const passages = lines.flatMap((p) => p.dates || []).filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(x) && x <= today);
+    const date = passages.length ? passages.sort().pop() : String(d.date || "").slice(0, 10);
+    if (!date) return;
+    const place = String(d.siteName || d.siteAddress || "").trim();
+    const key = (_normName(name) + "|" + _normName(place)).replace(/\s+/g, " ");
+    const prev = last.get(key);
+    if (!prev || date > prev.date) {
+      last.set(key, { key, name, place, date, doc: d, units: lines.reduce((s, p) => s + (Number(p.qty) || 0), 0) });
+    }
+  });
+
+  const activeClim = new Set(getAllContracts().filter((c) => {
+    const st = computeContractStatus(c);
+    const main = (c.pricing && c.pricing.mainService) || (c.pool && c.pool.type) || "";
+    return main === "entretien_clim" && (st === CONTRACT_STATUS.EN_COURS || st === CONTRACT_STATUS.A_RENOUVELER);
+  }).map((c) => _normName(c.client && c.client.name)));
+
+  return [...last.values()].filter((r) => {
+    if (activeClim.has(_normName(r.name))) return false;
+    const mem = getCloudMapEntry("climRemind", r.key);
+    r.contactedAt = mem && mem.lastDate === r.date ? mem.contactedAt || "" : "";
+    r.ignored = !!(mem && mem.lastDate === r.date && mem.ignored);
+    const d = new Date(r.date + "T00:00:00");
+    r.anniversary = formatDateYMD(new Date(d.getFullYear() + 1, d.getMonth(), d.getDate()));
+    r.remindFrom = formatDateYMD(new Date(d.getFullYear() + 1, d.getMonth() - 1, d.getDate()));
+    r.due = r.remindFrom <= today;
+    return !r.ignored;
+  }).filter((r) => !manualPlanningItems.some((it) => // déjà au planning
+    it && !it.isDone && it.date >= today && _normName(it.clientName) === _normName(r.name) &&
+    /clim/i.test(`${it.service || ""} ${it.label || ""} ${it.prestation || ""} ${it.customPrestation || ""}`)))
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+function _climHomeHtml() {
+  const all = computeClimReminders();
+  const due = all.filter((r) => r.due);
+  const todo = due.filter((r) => !r.contactedAt);
+  const next = all.find((r) => !r.due);
+  if (!all.length) return "";
+  const rows = [...todo, ...due.filter((r) => r.contactedAt)];
+  const shown = _climRemindAll ? rows : rows.slice(0, 5);
+  return `<div class="pro-block home-reminder">
+    <div class="pro-block-head">❄️ Entretiens clim à proposer${todo.length ? ` (${todo.length})` : ""}</div>
+    ${shown.map((r) => {
+      const k = encodeURIComponent(r.key).replace(/'/g, "%27");
+      return `<div class="hr-row${r.contactedAt ? " is-done" : ""}">
+        <div><strong>${escapeHtml(r.name)}</strong>
+        <small>${r.place && _normName(r.place) !== _normName(r.name) ? escapeHtml(r.place) + " · " : ""}Dernier entretien le ${_fmtDateFRSafe(r.date)}${r.contactedAt ? ` · Contacté le ${_fmtDateFRSafe(r.contactedAt)}` : ""}</small></div>
+        <button type="button" class="mat-mini" onclick="openClimRemind('${k}')">${r.contactedAt ? "Recontacter" : "Écrire"}</button>
+      </div>`;
+    }).join("")}
+    ${rows.length > 5 ? `<button type="button" class="mat-mini" onclick="_climRemindAll=!_climRemindAll; renderHomeReminders()">${_climRemindAll ? "Réduire" : `Voir les ${rows.length}`}</button>` : ""}
+    ${!rows.length && next ? `<div class="pro-ag-empty">Personne à relancer pour l'instant. Prochain : ${escapeHtml(next.name)}, à partir du ${_fmtDateFRSafe(next.remindFrom)}.</div>` : ""}
+    ${!rows.length && !next ? `<div class="pro-ag-empty">Personne à relancer pour l'instant.</div>` : ""}
+  </div>`;
+}
+
+function _findClimRemind(k) {
+  const key = decodeURIComponent(k);
+  return computeClimReminders().find((r) => r.key === key);
+}
+
+function openClimRemind(k) {
+  const r = _findClimRemind(k);
+  if (!r) return;
+  const c = _getClientByName(r.name) || {};
+  const phone = c.phone || (r.doc.client && r.doc.client.phone) || "";
+  const text = `Bonjour,
+
+Je suis passé le ${_fmtDateFRSafe(r.date)} pour l'entretien de ${r.units > 1 ? "vos climatisations" : "votre climatisation"}${r.place && _normName(r.place) !== _normName(r.name) ? ` (${r.place})` : ""}. ${r.anniversary < todayISO() ? "Cela fait plus d'un an" : "Cela fait bientôt un an"}, c'est donc le moment de prévoir le prochain entretien.
+
+Souhaitez-vous que je vous propose un créneau ? Dites-moi quels jours vous arrangent.
+
+Bien cordialement,
+Loïc – AquaClim Prestige`;
+  _openMaterielDialog(`
+    <h3>${escapeHtml(r.name)}</h3>
+    <p class="mat-dialog-sub">${phone ? escapeHtml(phone) : "Pas de téléphone dans sa fiche : copie le message."}</p>
+    <label for="climRemindText">Message</label>
+    <textarea id="climRemindText" rows="11">${escapeHtml(text)}</textarea>
+    <div class="mat-dialog-actions">
+      ${phone ? `<button type="button" class="btn btn-success" onclick="sendClimRemind('${k}', '${_normalizePhoneToWhatsApp(phone).replace("+", "")}')">Ouvrir WhatsApp</button>` : ""}
+      <button type="button" class="btn btn-secondary" onclick="copyClimRemind('${k}')">Copier</button>
+      <button type="button" class="btn btn-secondary" onclick="closeMaterielDialog()">Fermer</button>
+      <button type="button" class="mat-link-danger" onclick="ignoreClimRemind('${k}')">Ne plus me le proposer</button>
+    </div>`);
+}
+
+function _markClimContacted(k) {
+  const r = _findClimRemind(k);
+  if (r) saveCloudMapEntries("climRemind", { [r.key]: { lastDate: r.date, contactedAt: todayISO() } });
+}
+
+function sendClimRemind(k, phone) {
+  openExternalLink(`https://wa.me/${phone}?text=${encodeURIComponent(document.getElementById("climRemindText").value)}`);
+  closeMaterielDialog();
+  _markClimContacted(k);
+}
+
+function copyClimRemind(k) {
+  const el = document.getElementById("climRemindText");
+  const fail = () => { el.select(); showToast("Copie impossible, copie le texte à la main", "error"); };
+  if (!navigator.clipboard) return fail();
+  navigator.clipboard.writeText(el.value).then(() => {
+    showToast("Message copié", "success");
+    closeMaterielDialog();
+    _markClimContacted(k);
+  }, fail);
+}
+
+function ignoreClimRemind(k) {
+  const r = _findClimRemind(k);
+  closeMaterielDialog();
+  if (r) saveCloudMapEntries("climRemind", { [r.key]: { lastDate: r.date, ignored: true } });
+}
+
+function renderHomeReminders() {
+  const box = document.getElementById("homeReminders");
+  if (!box) return;
+  const part = (fn) => { try { return fn(); } catch (e) { console.error("Rappels accueil :", e); return ""; } };
+  const html = part(_urssafHomeHtml) + part(_climHomeHtml);
+  if (box.dataset.html !== html) { box.innerHTML = html; box.dataset.html = html; }
+}
+
+// ======================= ↩️ AVOIRS =======================
+// Un avoir est une « facture » négative (isAvoir) liée à la facture d'origine (avoirFor).
+// - facture déjà payée : l'avoir est remboursé, il baisse le CA à la date du remboursement ;
+// - facture pas payée : il baisse ce qui reste dû, et compte le jour où la facture est payée.
+const _round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+
+function isInvoiceCancelled(d) {
+  const credited = Number(d && d.creditedAmount) || 0;
+  return credited > 0 && credited >= (Number(d.totalTTC) || 0) - 0.005;
+}
+
+function isUnpaidInvoice(d) {
+  return !!d && d.type === "facture" && !d.paid && !d.isAvoir && !isInvoiceCancelled(d);
+}
+
+// Reste à payer, avoirs déduits
+function invoiceDue(d) {
+  return isUnpaidInvoice(d) ? _round2((Number(d.totalTTC) || 0) - (Number(d.creditedAmount) || 0)) : 0;
+}
+
+function _docKindLabel(d) {
+  if (d.type === "devis") return "Devis";
+  if (d.isAvoir) return "Avoir";
+  return d.isAcompte ? "Acompte" : "Facture";
+}
+
+// Part des ventes (produits, fournitures) dans un document, entre 0 et 1
+function _goodsShare(d) {
+  if (typeof d.goodsShare === "number") return d.goodsShare;
+  const pos = (d.prestations || []).filter((p) => p && Number(p.total) > 0);
+  const sum = pos.reduce((s, p) => s + Number(p.total), 0);
+  return sum ? pos.filter(_isGoodsLine).reduce((s, p) => s + Number(p.total), 0) / sum : 0;
+}
+
+function _avoirsOf(docs, invoiceId) {
+  return docs.filter((d) => d && d.isAvoir && d.avoirFor === invoiceId);
+}
+
+// Recalcule ce qui a été crédité sur une facture (après création ou suppression d'un avoir)
+function _recomputeCredited(docs, invoiceId) {
+  const inv = docs.find((d) => d.id === invoiceId);
+  if (!inv) return null;
+  const list = _avoirsOf(docs, invoiceId);
+  inv.creditedAmount = _round2(-list.reduce((s, d) => s + (Number(d.totalTTC) || 0), 0));
+  inv.avoirNumbers = list.map((d) => d.number).join(", ");
+  inv.updatedAt = new Date().toISOString();
+  return inv;
+}
+
+// Les avoirs déduits d'une facture suivent son paiement
+function _syncAvoirsPaid(docs, inv) {
+  if (!inv || inv.type !== "facture" || inv.isAvoir) return;
+  _avoirsOf(docs, inv.id).filter((a) => a.deducted).forEach((a) => {
+    if (!!a.paid === !!inv.paid && (a.paymentDate || "") === (inv.paymentDate || "") && (a.paymentMode || "") === (inv.paymentMode || "")) return;
+    a.paid = !!inv.paid;
+    a.paymentDate = inv.paymentDate || "";
+    a.paymentMode = inv.paymentMode || "";
+    a.paidUpdatedAt = Date.now();
+    saveSingleDocumentToFirestore(a);
+  });
+}
+
+function _nextAvoirNumber() {
+  const year = new Date().getFullYear();
+  const max = getAllDocuments().reduce((m, d) => {
+    const x = d && d.isAvoir && /^AV-(\d{4})-(\d{3,})$/.exec(d.number || "");
+    return x && Number(x[1]) === year ? Math.max(m, Number(x[2])) : m;
+  }, 0);
+  return `AV-${year}-${String(max + 1).padStart(3, "0")}`;
+}
+
+function openAvoirDialog(id) {
+  const inv = getDocument(id);
+  if (!inv) return;
+  const left = _round2((Number(inv.totalTTC) || 0) - (Number(inv.creditedAmount) || 0));
+  if (!(left > 0)) { showToast("Cette facture est déjà annulée", "info"); return; }
+  const first = !(Number(inv.creditedAmount) > 0);
+  _openMaterielDialog(`
+    <h3>Avoir sur ${escapeHtml(inv.number || "la facture")}</h3>
+    <p class="mat-dialog-sub">${escapeHtml(getClientText(inv.client))} · ${inv.paid ? "facture payée" : "facture pas encore payée"}</p>
+    <label for="avAmount">Montant de l'avoir (€)</label>
+    <input type="number" id="avAmount" min="0.01" max="${left}" step="0.01" inputmode="decimal" value="${left.toFixed(2)}" oninput="_onAvoirAmount(${left})">
+    <p class="mat-dialog-sub">${left.toFixed(2).replace(".", ",")} € = la facture est annulée en entier. Mets moins pour un geste ou une erreur partielle.</p>
+    <label for="avMotif">Raison</label>
+    <input type="text" id="avMotif" placeholder="Ex : erreur de quantité">
+    ${inv.paid ? `
+    <label for="avMode">Remboursé par</label>
+    <select id="avMode"><option value="virement">Virement</option><option value="cheque">Chèque</option><option value="especes">Espèces</option><option value="cb">CB</option></select>
+    <label for="avDate">Date du remboursement</label>
+    <input type="date" id="avDate" value="${todayISO()}">` : ""}
+    ${first ? `<label class="mat-pick" id="avRedoRow"><input type="checkbox" id="avRedo"> Refaire ensuite la facture corrigée</label>` : ""}
+    <div class="mat-dialog-actions">
+      <button type="button" class="btn btn-primary" onclick="saveAvoirDialog('${escapeHtml(inv.id)}')">Créer l'avoir</button>
+      <button type="button" class="btn btn-secondary" onclick="closeMaterielDialog()">Annuler</button>
+    </div>`);
+}
+
+function _onAvoirAmount(left) {
+  const row = document.getElementById("avRedoRow");
+  if (row) row.classList.toggle("hidden", Number(document.getElementById("avAmount").value) < left);
+}
+
+function saveAvoirDialog(id) {
+  const get = (x) => document.getElementById(x);
+  const inv = getDocument(id);
+  const left = _round2((Number(inv.totalTTC) || 0) - (Number(inv.creditedAmount) || 0));
+  const amount = _round2(get("avAmount").value);
+  if (!(amount > 0) || amount > left) {
+    showToast(`Le montant doit être entre 0,01 et ${left.toFixed(2).replace(".", ",")} €`, "warning", 4000);
+    get("avAmount").focus();
+    return;
+  }
+  if (inv.paid && !get("avDate").value) { get("avDate").focus(); return; }
+  const redo = !!(get("avRedo") && get("avRedo").checked && amount === left);
+  const avoir = createAvoir(id, {
+    amount,
+    motif: get("avMotif").value.trim(),
+    mode: inv.paid ? get("avMode").value : "",
+    date: inv.paid ? get("avDate").value : "",
+  });
+  closeMaterielDialog();
+  if (!avoir) return;
+  showToast(`Avoir ${avoir.number} créé`, "success");
+  if (redo) { _createCorrectedInvoice(id); return; }
+  showConfirmDialog({
+    title: `Avoir ${avoir.number} créé`,
+    message: "Envoie-le à ton client : il remplace ou corrige la facture d'origine.",
+    confirmLabel: "Voir l'avoir",
+    cancelLabel: "Fermer",
+    variant: "success",
+    icon: "↩️",
+    onConfirm: () => openPrintable(avoir.id, true),
+  });
+}
+
+function createAvoir(invoiceId, { amount, motif, mode, date }) {
+  const docs = getAllDocuments();
+  const inv = docs.find((d) => d.id === invoiceId);
+  if (!inv) return null;
+  const total = _round2(inv.totalTTC);
+  const full = !(Number(inv.creditedAmount) > 0) && amount === total;
+  const rate = Number(inv.tvaRate) || 0;
+  const now = new Date().toISOString();
+
+  const lines = full
+    ? (inv.prestations || []).map((p) => ({
+        ...p,
+        price: p.price ? -Number(p.price) : 0,
+        total: p.total ? -Number(p.total) : 0,
+        purchase: 0,
+      }))
+    : [{
+        desc: motif || `Réduction accordée sur la facture ${inv.number}`,
+        qty: 1,
+        price: -(amount / (1 + rate / 100)),
+        total: -(amount / (1 + rate / 100)),
+        unit: "forfait",
+        kind: "avoir_partiel",
+        isDetail: false,
+        purchase: 0,
+        dates: [],
+        detail: "",
+      }];
+
+  const avoir = {
+    id: generateId("AV"),
+    type: "facture",
+    isAvoir: true,
+    number: _nextAvoirNumber(),
+    date: todayISO(),
+    validityDate: "",
+    subject: `${full ? "Annulation de la facture" : "Avoir sur la facture"} ${inv.number}${inv.subject ? " – " + inv.subject : ""}`,
+    client: { ...(inv.client || {}) },
+    siteCivility: inv.siteCivility || "",
+    siteName: inv.siteName || "",
+    siteAddress: inv.siteAddress || "",
+    conditionsType: inv.conditionsType || "",
+    prestations: lines,
+    tvaRate: rate,
+    discountRate: full ? Number(inv.discountRate) || 0 : 0,
+    notes: "",
+    status: "",
+    avoirFor: inv.id,
+    avoirForNumber: inv.number || "",
+    avoirForDate: inv.date || "",
+    avoirMotif: motif || "",
+    avoirFull: full,
+    goodsShare: _goodsShare(inv),
+    deducted: !inv.paid,
+    paid: !!inv.paid,
+    paymentMode: inv.paid ? mode : "",
+    paymentDate: inv.paid ? date : "",
+    paidUpdatedAt: Date.now(),
+    createdAt: now,
+    updatedAt: now,
+  };
+  _recomputeDocTotals(avoir);
+
+  docs.push(avoir);
+  _recomputeCredited(docs, inv.id);
+  addHistoryEntry(inv, { type: "update", detail: `Avoir ${avoir.number} de ${amount.toFixed(2)} €` });
+  saveDocuments(docs);
+  saveSingleDocumentToFirestore(avoir);
+  saveSingleDocumentToFirestore(inv);
+  loadDocumentsList();
+  refreshHomeStats();
+  return avoir;
+}
+
+// Nouvelle facture reprenant celle qui vient d'être annulée ; elle récupère ses liens
+// (contrat, devis) pour que l'échéance ou le devis ne soit pas facturé deux fois.
+function _createCorrectedInvoice(oldId) {
+  const docs = getAllDocuments();
+  const old = docs.find((d) => d.id === oldId);
+  if (!old) return;
+  const now = new Date().toISOString();
+  const copy = JSON.parse(JSON.stringify(old));
+  ["meta", "history", "creditedAmount", "avoirNumbers"].forEach((k) => delete copy[k]);
+  Object.assign(copy, {
+    id: generateId("FAC"),
+    number: getNextNumber("facture"),
+    date: todayISO(),
+    paid: false,
+    paymentMode: "",
+    paymentDate: "",
+    paidUpdatedAt: Date.now(),
+    createdAt: now,
+    updatedAt: now,
+  });
+  old.contractId = null;
+  old.sourceDevisId = null;
+  old.acompteDevisId = null;
+  docs.push(copy);
+  saveDocuments(docs);
+  saveSingleDocumentToFirestore(copy);
+  saveSingleDocumentToFirestore(old);
+  if (currentListType !== "facture") switchListType("facture");
+  loadDocument(copy.id);
+  showToast(`Facture ${copy.number} prête : corrige-la puis enregistre`, "info", 5000);
+}
+
+// ======================= 💶 ACOMPTES =======================
+// Une facture d'acompte (isAcompte) est liée au devis par acompteDevisId, pas par
+// sourceDevisId : la facture finale reste à faire, et elle déduit les acomptes.
+function _acomptesOf(docs, devisId) {
+  return docs.filter((d) => d && d.isAcompte && d.acompteDevisId === devisId && !isInvoiceCancelled(d));
+}
+
+function _finalInvoiceOf(docs, devisId) {
+  return docs.find((d) => d.type === "facture" && d.sourceDevisId === devisId && !isInvoiceCancelled(d));
+}
+
+function _acompteNet(d) {
+  return _round2((Number(d.totalTTC) || 0) - (Number(d.creditedAmount) || 0));
+}
+
+function openAcompteDialog(devisId) {
+  const docs = getAllDocuments();
+  const devis = docs.find((d) => d.id === devisId && d.type === "devis");
+  if (!devis) return;
+  if (_finalInvoiceOf(docs, devisId)) { showToast("La facture de ce devis existe déjà", "info"); return; }
+  const total = _round2(devis.totalTTC);
+  const already = _round2(_acomptesOf(docs, devisId).reduce((s, d) => s + _acompteNet(d), 0));
+  const left = _round2(total - already);
+  if (!(left > 0)) { showToast("Tout le devis est déjà facturé en acomptes", "info"); return; }
+  const rate = Number(devis.acompteRate) || 30;
+  const amount = Math.min(left, _round2((total * rate) / 100));
+  _openMaterielDialog(`
+    <h3>Demander un acompte</h3>
+    <p class="mat-dialog-sub">${escapeHtml(getClientText(devis.client))} · ${escapeHtml(devis.number || "")} · ${formatEuro(total)}${already ? `<br>Déjà demandé : ${formatEuro(already)}` : ""}</p>
+    <label for="acRate">Pourcentage du devis (%)</label>
+    <input type="number" id="acRate" min="1" max="100" step="1" inputmode="decimal" value="${rate}"
+           oninput="document.getElementById('acAmount').value=_round2(${total}*this.value/100).toFixed(2)">
+    <label for="acAmount">Montant de l'acompte (€)</label>
+    <input type="number" id="acAmount" min="0.01" max="${left}" step="0.01" inputmode="decimal" value="${amount.toFixed(2)}"
+           oninput="document.getElementById('acRate').value=_round2(this.value*100/${total})">
+    <div class="mat-dialog-actions">
+      <button type="button" class="btn btn-primary" onclick="saveAcompteDialog('${escapeHtml(devisId)}', ${left})">Créer la facture d'acompte</button>
+      <button type="button" class="btn btn-secondary" onclick="closeMaterielDialog()">Annuler</button>
+    </div>`);
+}
+
+function saveAcompteDialog(devisId, left) {
+  const input = document.getElementById("acAmount");
+  const amount = _round2(input.value);
+  if (!(amount > 0) || amount > left) {
+    showToast(`Le montant doit être entre 0,01 et ${left.toFixed(2).replace(".", ",")} €`, "warning", 4000);
+    input.focus();
+    return;
+  }
+  closeMaterielDialog();
+  const f = createAcompteInvoice(devisId, amount);
+  if (!f) return;
+  showConfirmDialog({
+    title: `Facture d'acompte ${f.number} créée`,
+    message: "Envoie-la à ton client. Quand tu factureras ce devis, l'acompte sera déduit tout seul.",
+    confirmLabel: "Voir la facture",
+    cancelLabel: "Fermer",
+    variant: "success",
+    icon: "💶",
+    onConfirm: () => openPrintable(f.id, true),
+  });
+}
+
+function createAcompteInvoice(devisId, amount) {
+  const docs = getAllDocuments();
+  const devis = docs.find((d) => d.id === devisId && d.type === "devis");
+  if (!devis) return null;
+  const rate = Number(devis.tvaRate) || 0;
+  const pct = String(_round2((amount * 100) / devis.totalTTC)).replace(".", ",");
+  const ht = amount / (1 + rate / 100);
+  const now = new Date().toISOString();
+  const f = {
+    id: generateId("FAC"),
+    type: "facture",
+    isAcompte: true,
+    acompteDevisId: devis.id,
+    acompteDevisNumber: devis.number || "",
+    goodsShare: _goodsShare(devis),
+    number: getNextNumber("facture"),
+    date: todayISO(),
+    validityDate: "",
+    subject: `Acompte sur devis ${devis.number || ""}${devis.subject ? " – " + devis.subject : ""}`,
+    client: { ...(devis.client || {}) },
+    siteCivility: devis.siteCivility || "",
+    siteName: devis.siteName || "",
+    siteAddress: devis.siteAddress || "",
+    conditionsType: devis.conditionsType || "",
+    prestations: [{
+      desc: `Acompte de ${pct} % sur le devis ${devis.number || ""}`,
+      detail: `Montant total du devis : ${formatEuro(devis.totalTTC)}`,
+      qty: 1,
+      price: ht,
+      total: ht,
+      unit: "forfait",
+      kind: "acompte",
+      isDetail: false,
+      purchase: 0,
+      dates: [],
+    }],
+    tvaRate: rate,
+    discountRate: 0,
+    notes: "Règlement à réception de facture.\nCet acompte sera déduit de la facture finale.",
+    paid: false,
+    paymentMode: "",
+    paymentDate: "",
+    status: "",
+    createdAt: now,
+    updatedAt: now,
+  };
+  _recomputeDocTotals(f);
+  docs.push(f);
+  saveDocuments(docs);
+  saveSingleDocumentToFirestore(f);
+  loadDocumentsList();
+  refreshHomeStats();
+  return f;
+}
+
+// Facture finale : retire les acomptes déjà facturés (lignes négatives)
+function _deductAcomptes(invoice, devisId) {
+  const list = _acomptesOf(getAllDocuments(), devisId);
+  if (!list.length) return;
+  // La remise du devis devient une ligne, sinon elle s'appliquerait aussi aux acomptes
+  if (Number(invoice.discountRate) > 0) {
+    const off = _round2((Number(invoice.subtotal) || 0) * (Number(invoice.discountRate) / 100));
+    invoice.prestations.push(_minusLine(`Remise ${String(invoice.discountRate).replace(".", ",")} %`, off, "remise"));
+    invoice.discountRate = 0;
+  }
+  const coef = 1 + (Number(invoice.tvaRate) || 0) / 100;
+  list.forEach((a) => invoice.prestations.push(_minusLine(
+    `Acompte déjà facturé : ${a.number} du ${_fmtDateFRSafe(a.date)}`, _acompteNet(a) / coef, "acompte_deduit")));
+  _recomputeDocTotals(invoice);
+}
+
+function _minusLine(desc, amount, kind) {
+  return { desc, qty: 1, price: -amount, total: -amount, unit: "forfait", kind, isDetail: false, purchase: 0, dates: [], detail: "" };
 }
 
 /**
@@ -5345,8 +6080,9 @@ function computeCAMonthsForYear(year) {
       const split = splitInvoiceUrssaf(d);
       month.paidGoods    += split.goods;
       month.paidServices += split.services;
-      month.paidCount += 1;
+      if (!d.isAvoir) month.paidCount += 1;
     } else {
+      if (!isUnpaidInvoice(d)) return; // avoir pas encore déduit, ou facture annulée
       // 📋 Facture non payée → classée par date d'émission (activité de facturation)
       if (!d.date) return;
       const dtEmit = new Date(d.date + "T00:00:00");
@@ -5355,10 +6091,11 @@ function computeCAMonthsForYear(year) {
       if (year && yEmit !== year) return;
       const mIndex = dtEmit.getMonth();
       const month = months[mIndex];
-      month.totalHT  += ht;
-      month.totalTVA += tva;
-      month.totalTTC += ttc;
-      month.unpaidTTC  += ttc;
+      const left = ttc ? invoiceDue(d) / ttc : 1; // part restante si avoir partiel
+      month.totalHT  += ht * left;
+      month.totalTVA += tva * left;
+      month.totalTTC += ttc * left;
+      month.unpaidTTC  += ttc * left;
       month.unpaidCount += 1;
     }
   });
@@ -6135,7 +6872,7 @@ function exportCAFullCSV() {
     if (year && y !== year) return;
 
     const dateStr = dt.toLocaleDateString("fr-FR");
-    const statut = d.paid ? "OUI" : "NON";
+    const statut = d.isAvoir ? "AVOIR" : isInvoiceCancelled(d) ? "ANNULEE" : d.paid ? "OUI" : "NON";
     const dateReg = d.paymentDate
       ? new Date(d.paymentDate).toLocaleDateString("fr-FR")
       : "";
@@ -6649,6 +7386,19 @@ ${signature}`;
   // =========================
   // 2) FACTURE
   // =========================
+  if (entity?.isAvoir) {
+    return {
+      mailSubject: `Avoir ${number}`,
+      body: `${greeting}
+
+Je vous adresse l'avoir ${number} de ${fmtMoney(-totalTTC)}, qui ${entity.avoirFull ? "annule" : "vient en déduction de"} la facture ${entity.avoirForNumber}.
+
+Je reste à votre disposition.
+
+${signature}`,
+    };
+  }
+
   if (entity?.type === "facture") {
     const rawSubject = entity?.subject || "";
     const cleanLabel = _formatInvoiceServiceLabel(rawSubject);
@@ -6826,7 +7576,7 @@ function quickSendEmail(id) {
   const overlay = document.getElementById("sendPopup");
 
   if (infoEl) {
-    const typeLabel = doc.type === "facture" ? "Facture" : doc.type === "devis" ? "Devis" : "Document";
+    const typeLabel = _docKindLabel(doc);
     infoEl.textContent = `${typeLabel} ${doc.number || ""} – ${doc?.client?.name || ""}`;
   }
   if (txtArea) txtArea.value = body;
@@ -10147,6 +10897,19 @@ function _sumDevisProductCost() {
   return total;
 }
 
+// Part des produits et fournitures dans le total des lignes du formulaire
+function _formGoodsShare() {
+  let goods = 0, all = 0;
+  document.querySelectorAll(".prestation-line").forEach((line) => {
+    const total = (parseFloat(line.querySelector(".prestation-qty")?.value) || 0) *
+      (parseFloat(line.querySelector(".prestation-price")?.value) || 0);
+    if (!(total > 0)) return;
+    all += total;
+    if (_isGoodsLine(line.dataset)) goods += total;
+  });
+  return all ? goods / all : 0;
+}
+
 // 💰 Calcule et affiche la marge nette PRIVÉE (jamais imprimée).
 //    Coût = produits du devis (auto) + autres coûts (manuel).
 //    Net = Recette − coût total − charges URSSAF estimées.
@@ -10158,7 +10921,17 @@ function computeMargeNette() {
   const rate = parseFloat(document.getElementById("margeRate")?.value || "0") || 0;
   const impotRate = parseFloat(document.getElementById("margeImpotRate")?.value || "0") || 0;
 
-  const charges = recette * (rate / 100);
+  // Les produits et fournitures cotisent au taux « ventes », le reste au taux « prestations »
+  const saleRate = Number(localStorage.getItem("caUrssafSaleRate") ?? 12.3) || 0;
+  const goodsPart = localStorage.getItem("urssafSplit") === "0" ? 0 : _formGoodsShare();
+  const chargeRate = rate * (1 - goodsPart) + saleRate * goodsPart;
+  const charges = recette * (chargeRate / 100);
+  const rateHint = document.getElementById("margeRateHint");
+  if (rateHint) {
+    rateHint.textContent = goodsPart
+      ? `Sur la main-d'œuvre. Produits et fournitures : ${String(saleRate).replace(".", ",")} %`
+      : "";
+  }
   const impots = recette * (impotRate / 100);
   const brute = recette - cost;
   const net = recette - cost - charges - impots;
@@ -10208,7 +10981,7 @@ function computeMargeNette() {
   // 💡 Tarif conseillé pour atteindre l'objectif €/h net
   const sugEl = document.getElementById("margeSuggested");
   if (sugEl) {
-    const r = (rate + impotRate) / 100;
+    const r = (chargeRate + impotRate) / 100;
     const denom = 1 - r;
     if (hours > 0 && target > 0 && denom > 0 && netPerHour != null && netPerHour < target) {
       // net = recette*(1−r) − cost  →  recette = (objectif*heures + cost) / (1−r)
@@ -10437,6 +11210,8 @@ function newDocument(type) {
   if (_mtNew) _mtNew.value = "50";
   const _ndNew = document.getElementById("noDevisRequired");
   if (_ndNew) _ndNew.checked = false;
+  const _arNew = document.getElementById("acompteRate");
+  if (_arNew) _arNew.value = "";
 
   const clientCivilityEl = document.getElementById("clientCivility");
   if (clientCivilityEl) clientCivilityEl.value = "";
@@ -10522,6 +11297,11 @@ function loadDocument(id) {
 
   const doc = getDocument(id);
   if (!doc) return;
+  if (doc.isAvoir) {
+    showToast("Un avoir ne se modifie pas : supprime-le et refais-le si besoin", "info", 4500);
+    openPrintable(id, true);
+    return;
+  }
   const _docBeforeOpen = JSON.stringify(doc);
   doc.client = doc.client || {};
   doc.prestations = Array.isArray(doc.prestations) ? doc.prestations : [];
@@ -10549,6 +11329,8 @@ function loadDocument(id) {
   if (_mt) _mt.value = (doc._margeTarget != null) ? doc._margeTarget : "50";
   const _nd = document.getElementById("noDevisRequired");
   if (_nd) _nd.checked = !!doc._noDevisRequired;
+  const _ar = document.getElementById("acompteRate");
+  if (_ar) _ar.value = doc.acompteRate || "";
   document.getElementById("clientName").value = doc.client.name || "";
   document.getElementById("clientAddress").value = doc.client.address || "";
   document.getElementById("clientPhone").value = doc.client.phone || "";
@@ -11080,6 +11862,9 @@ const totalTTC = subtotalAfterDiscount + tvaAmount;
     // 🧾 Dispense de devis (facture directe autorisée > 150 € particulier)
     _noDevisRequired: document.getElementById("noDevisRequired")?.checked || false,
 
+    // 💶 Acompte demandé à la commande (devis), en %
+    acompteRate: Math.min(100, Math.max(0, _num(document.getElementById("acompteRate")?.value))),
+
     paymentMode:
       docType === "facture"
         ? (payMode !== "" ? payMode : (existing?.paymentMode || ""))
@@ -11131,6 +11916,7 @@ const totalTTC = subtotalAfterDiscount + tvaAmount;
     const idx = docs.findIndex((d) => d.id === doc.id);
     if (idx >= 0) docs[idx] = doc;
     else docs.push(doc);
+    _syncAvoirsPaid(docs, doc);
     saveDocuments(docs);
   } catch (e) {
     // ⚠️ Plus jamais de "rien ne se passe" : on affiche la vraie raison
@@ -11269,14 +12055,30 @@ function maybeUpdateClientFromDoc(doc) {
 }
 
 
+// Une facture qui a un avoir ne peut pas disparaître : l'avoir la cite
+function _blockedByAvoir(docs, id) {
+  const list = _avoirsOf(docs, id);
+  if (!list.length) return false;
+  showConfirmDialog({
+    title: "Cette facture a un avoir",
+    message: `L'avoir ${list.map((a) => a.number).join(", ")} fait référence à cette facture. Garde les deux, ou supprime d'abord l'avoir.`,
+    confirmLabel: "OK",
+    cancelLabel: "",
+    variant: "info",
+    icon: "ℹ️",
+  });
+  return true;
+}
+
 // Supprimer depuis la LISTE (bouton "Supprimer" dans le tableau)
 
 function deleteDocument(id) {
   const docs = getAllDocuments();
   const doc = docs.find((d) => d.id === id);
   if (!doc) return;
+  if (_blockedByAvoir(docs, id)) return;
 
-  const typeLabel = doc.type === "devis" ? "DEVIS" : "FACTURE";
+  const typeLabel = doc.isAvoir ? "AVOIR" : doc.type === "devis" ? "DEVIS" : "FACTURE";
   const subject =
     doc.subject && doc.subject.trim() ? doc.subject.trim() : "Sans objet";
 
@@ -11284,6 +12086,7 @@ function deleteDocument(id) {
   const message =
     `Êtes-vous sûr de vouloir supprimer le ${typeLabel} ${doc.number} :\n` +
     `« ${subject} » ?\n\n` +
+    (typeLabel === "FACTURE" ? `Si tu l'as déjà envoyée au client, fais plutôt un avoir.\n\n` : "") +
     `Cette action est définitive.`;
 
   showConfirmDialog({
@@ -11295,7 +12098,9 @@ function deleteDocument(id) {
     icon: "⚠️",
     onConfirm: function () {
       const newDocs = docs.filter((d) => d.id !== id);
+      const credited = doc.isAvoir ? _recomputeCredited(newDocs, doc.avoirFor) : null;
       saveDocuments(newDocs);
+      if (credited) saveSingleDocumentToFirestore(credited);
 
       if (db) {
         db.collection("documents")
@@ -11370,6 +12175,7 @@ function deleteCurrent() {
   }
 
   // 2) Document déjà enregistré -> vraie suppression
+  if (_blockedByAvoir(getAllDocuments(), currentDocumentId)) return;
   const typeLabel = type === "devis" ? "DEVIS" : "FACTURE";
   const title = `Supprimer le ${typeLabel}`;
   const message =
@@ -11435,7 +12241,8 @@ function duplicateDocument(id) {
   [
     "meta", "history", "signature", "signatureDate", "contractId", "contractReference",
     "sourceDevisId", "sourceDevisNumber", "sourceFactureId", "sourceFactureNumber",
-    "paidUpdatedAt", "updatedAt",
+    "paidUpdatedAt", "updatedAt", "creditedAmount", "avoirNumbers",
+    "isAcompte", "acompteDevisId", "acompteDevisNumber", "goodsShare",
   ].forEach((k) => delete copy[k]);
 
   copy.createdAt = new Date().toISOString();
@@ -12466,7 +13273,7 @@ function auditDocument(doc) {
   }
 
   if (doc.type === "facture") {
-    if (!doc.paid) {
+    if (isUnpaidInvoice(doc)) {
       const age = daysBetween(doc.date, today);
       if (age >= 30) {
         add("Paiement", "crit", `Facture impayée depuis ${age} jours.`);
@@ -12854,6 +13661,33 @@ function _buildEmptyStateHtml() {
   );
 }
 
+function _avoirStatusText(a) {
+  if (!a.deducted) return `Remboursé le ${_fmtDateFRSafe(a.paymentDate)}`;
+  return a.avoirFull ? `Annule ${escapeHtml(a.avoirForNumber)}` : `Déduit de ${escapeHtml(a.avoirForNumber)}`;
+}
+
+function _avoirSubHtml(d) {
+  if (!(d.creditedAmount > 0)) return "";
+  return `<div class="status-sub">Avoir de ${formatEuro(d.creditedAmount)}${d.paid ? "" : ` · reste ${formatEuro(invoiceDue(d))}`}</div>`;
+}
+
+function _acompteSubHtml(docs, devis) {
+  return _acomptesOf(docs, devis.id).map((a) =>
+    `<div class="status-sub">Acompte ${escapeHtml(a.number)} : ${formatEuro(_acompteNet(a))} ${a.paid ? "payé" : "pas encore payé"}</div>`).join("");
+}
+
+// Boutons « Avoir » (facture) et « Acompte » (devis accepté pas encore facturé)
+function _docExtraButtons(docs, d) {
+  if (d.type === "facture") {
+    return d.isAvoir || isInvoiceCancelled(d) || !(Number(d.totalTTC) > 0) ? "" :
+      `<button class="qa-btn" type="button" title="Annuler ou corriger cette facture" onclick="openAvoirDialog('${d.id}')">↩️ Avoir</button>`;
+  }
+  return d.type === "devis" && d.status === "accepte" && !_finalInvoiceOf(docs, d.id) &&
+    !getAllContracts().some((c) => c.meta && c.meta.sourceDevisId === d.id)
+    ? `<button class="qa-btn" type="button" title="Créer une facture d'acompte" onclick="openAcompteDialog('${d.id}')">💶 Acompte</button>`
+    : "";
+}
+
 function loadDocumentsList() {
   // Cas spécial : onglet Contrats
   if (currentListType === "contrat") {
@@ -12900,7 +13734,7 @@ function loadDocumentsList() {
     // Filtre "seulement les factures impayées"
     const unpaidToggle = document.getElementById("filterUnpaid");
     if (unpaidToggle && unpaidToggle.checked) {
-      filtered = filtered.filter((d) => !d.paid);
+      filtered = filtered.filter(isUnpaidInvoice);
     }
   }
 
@@ -12938,8 +13772,8 @@ function loadDocumentsList() {
     // 🔴 FACTURES : les impayées en haut (ça saute aux yeux) —
     //    SAUF quand on trie par numéro, où on veut un tri purement par n°.
     if (currentListType === "facture" && !String(sortMode).startsWith("number")) {
-      const ua = a.paid ? 1 : 0;
-      const ub = b.paid ? 1 : 0;
+      const ua = isUnpaidInvoice(a) ? 0 : 1;
+      const ub = isUnpaidInvoice(b) ? 0 : 1;
       if (ua !== ub) return ua - ub; // impayée (0) avant payée (1)
     }
 
@@ -12984,14 +13818,14 @@ function loadDocumentsList() {
 
   filtered.forEach((doc) => {
     const tr = document.createElement("tr");
-    const typeLabel = doc.type === "devis" ? "Devis" : "Facture";
+    const typeLabel = _docKindLabel(doc);
 
     // Badge type (Devis / Facture payée / non payée)
     let badgeClass;
     if (doc.type === "devis") {
       badgeClass = "badge-devis";
     } else {
-      badgeClass = doc.paid ? "badge-facture-paid" : "badge-facture-unpaid";
+      badgeClass = doc.isAvoir || isInvoiceCancelled(doc) ? "badge-avoir" : doc.paid ? "badge-facture-paid" : "badge-facture-unpaid";
     }
 
     // ====== STATUT (colonne) ======
@@ -13080,7 +13914,9 @@ function loadDocumentsList() {
         } onchange="setPaymentMode('${doc.id}', 'cheque')"> Chèque</label>` +
         `</div>`;
 
-      statutHTML += "<br>" + modeRadio;
+      if (doc.isAvoir) statutHTML = `<span class="badge badge-avoir">${_avoirStatusText(doc)}</span>`;
+      else if (isInvoiceCancelled(doc)) statutHTML = `<span class="badge badge-avoir">Annulée</span><div class="status-sub">par ${escapeHtml(doc.avoirNumbers || "avoir")}</div>`;
+      else statutHTML += _avoirSubHtml(doc) + "<br>" + modeRadio;
     }
 
     // --- DEVIS ---
@@ -13139,7 +13975,7 @@ function loadDocumentsList() {
         `</select>`;
 
       statutHTML =
-        `<span class="badge ${badgeDevisClass}">${text}</span><br>` +
+        `<span class="badge ${badgeDevisClass}">${text}</span>${_acompteSubHtml(docs, doc)}<br>` +
         selectHtml;
     }
 
@@ -13148,7 +13984,7 @@ function loadDocumentsList() {
     let printBtnClass = "btn btn-primary btn-small";
 
     if (doc.type === "facture") {
-      if (doc.paid) {
+      if (!isUnpaidInvoice(doc)) {
         openBtnClass = "btn btn-success btn-small";
         printBtnClass = "btn btn-success btn-small";
       } else {
@@ -13162,7 +13998,7 @@ function loadDocumentsList() {
 
     // ⚡ Actions rapides (sans ouvrir le document)
     const qaPaidBtn =
-      doc.type === "facture"
+      doc.type === "facture" && !doc.isAvoir && !isInvoiceCancelled(doc)
         ? (doc.paid
             ? `<button class="qa-btn qa-unpaid" type="button" title="Marquer en attente"
                        onclick="quickMarkPaid('${doc.id}')">↩️ En attente</button>`
@@ -13173,8 +14009,8 @@ function loadDocumentsList() {
     const actionsHtml =
       `<div class="actions-btns">` +
       `<div class="actions-btns-row">
-           <button class="${openBtnClass}" type="button"
-                   onclick="loadDocument('${doc.id}')">Modifier</button>
+           ${doc.isAvoir ? "" : `<button class="${openBtnClass}" type="button"
+                   onclick="loadDocument('${doc.id}')">Modifier</button>`}
            <button class="${printBtnClass}" type="button"
                    onclick="openPrintable('${doc.id}')">Imprimer</button>
          </div>` +
@@ -13187,7 +14023,7 @@ function loadDocumentsList() {
       `<div class="qa-row">
            <button class="qa-btn qa-email" type="button" title="Envoyer par email"
                    onclick="quickSendEmail('${doc.id}')">📧 Email</button>
-           ${qaPaidBtn}
+           ${qaPaidBtn}${_docExtraButtons(docs, doc)}
          </div>` +
       `</div>`;
 
@@ -13237,6 +14073,7 @@ function _renderMobileDocList(docs) {
     return;
   }
 
+  const allDocs = getAllDocuments();
   docs.forEach(doc => {
     const isDevis   = doc.type === "devis";
     const isFacture = doc.type === "facture";
@@ -13281,7 +14118,11 @@ function _renderMobileDocList(docs) {
         statusCls = m[0]; statusLabel = m[1]; cardStatusClass = m[2];
       }
     } else if (isFacture) {
-      if (doc.paid) {
+      if (doc.isAvoir || isInvoiceCancelled(doc)) {
+        statusCls = "mdoc-status--neutral";
+        statusLabel = doc.isAvoir ? _avoirStatusText(doc) : `Annulée par ${escapeHtml(doc.avoirNumbers || "avoir")}`;
+        cardStatusClass = "mdoc-card--avoir";
+      } else if (doc.paid) {
         statusCls = "mdoc-status--paid";
         statusLabel = "Payée";
         cardStatusClass = "mdoc-card--paid";
@@ -13303,12 +14144,11 @@ function _renderMobileDocList(docs) {
     const num = escapeHtml(doc.number || "");
     const subject = escapeHtml(doc.subject || "");
     const amount = formatEuro(doc.totalTTC);
-    const typeIcon = isDevis ? "📄" : "💰";
-    const typeLabel = isDevis ? "Devis" : "Facture";
+    const typeIcon = isDevis ? "📄" : doc.isAvoir ? "↩️" : "💰";
 
     // Sélecteur de mode de paiement (factures uniquement)
     let payRow = "";
-    if (isFacture) {
+    if (isFacture && !doc.isAvoir && !isInvoiceCancelled(doc)) {
       const mode = doc.paymentMode || "";
       const opt = (val, label) =>
         `<option value="${val}" ${mode === val ? "selected" : ""}>${label}</option>`;
@@ -13326,7 +14166,7 @@ function _renderMobileDocList(docs) {
       </div>`;
     }
 
-    const paidDateSub = (isFacture && doc.paid && doc.paymentDate)
+    const paidDateSub = (isFacture && doc.paid && doc.paymentDate && !doc.isAvoir && !isInvoiceCancelled(doc))
       ? `<span class="mdoc-status-sub">le ${new Date(doc.paymentDate).toLocaleDateString("fr-FR")}</span>`
       : "";
 
@@ -13340,6 +14180,7 @@ function _renderMobileDocList(docs) {
       <div class="mdoc-statusrow">
         <span class="mdoc-status ${statusCls}">${statusLabel}</span>
         ${paidDateSub}
+        ${isDevis ? _acompteSubHtml(allDocs, doc) : doc.isAvoir || isInvoiceCancelled(doc) ? "" : _avoirSubHtml(doc)}
       </div>
       <div class="mdoc-client">${clientName}</div>
       <div class="mdoc-meta">
@@ -13348,10 +14189,11 @@ function _renderMobileDocList(docs) {
       </div>
       ${payRow}
       <div class="mdoc-actions">
-        <button class="btn btn-primary btn-small" onclick="loadDocument('${doc.id}')">✏️ Modifier</button>
+        ${doc.isAvoir ? "" : `<button class="btn btn-primary btn-small" onclick="loadDocument('${doc.id}')">✏️ Modifier</button>`}
         <button class="btn btn-secondary btn-small" onclick="openPrintable('${doc.id}', true)">👁 Aperçu</button>
         <button class="btn btn-success btn-small" onclick="openPrintable('${doc.id}')">🖨 Imprimer</button>
         <button class="qa-btn qa-email" onclick="quickSendEmail('${doc.id}')">📧 Email</button>
+        ${_docExtraButtons(allDocs, doc)}
         <button class="btn btn-danger btn-small" onclick="deleteDocument('${doc.id}')">🗑</button>
       </div>
     `;
@@ -14493,7 +15335,7 @@ function _renderMobileContractsList(contracts) {
 
 function handleAfterInvoicePaid(doc) {
   try {
-    if (!doc || doc.type !== "facture") return;
+    if (!doc || doc.type !== "facture" || doc.isAcompte || doc.isAvoir) return;
 
     // 1) On regarde les prestations
     const hasClimKind =
@@ -14630,6 +15472,8 @@ function createInvoiceFromDevis(devis, dateOverride) {
     updatedAt: new Date().toISOString(),
   };
 
+  _deductAcomptes(invoice, devis.id);
+
   // Sauvegarde locale
   const docs = getAllDocuments();
   docs.push(invoice);
@@ -14659,7 +15503,7 @@ function transformToInvoice() {
   if (!devis) return;
 
   // Garde anti-doublon : une facture existe déjà pour ce devis
-  const existing = docs.find(d => d.type === "facture" && d.sourceDevisId === devis.id);
+  const existing = _finalInvoiceOf(docs, devis.id);
   if (existing) {
     showConfirmDialog({
       title: "Facture déjà créée",
@@ -14766,6 +15610,7 @@ try {
   }
 } catch (e) {}
 
+_syncAvoirsPaid(docs, doc);
 // 💾 On sauvegarde d'abord la facture modifiée
 saveDocuments(docs);
   if (typeof refreshMicroTVAState === "function") refreshMicroTVAState(true);
@@ -14925,9 +15770,7 @@ if (
       const linkedContracts =
         (typeof getAllContracts === "function" ? getAllContracts() : [])
           .filter((c) => c.meta && c.meta.sourceDevisId === doc.id);
-      const existingFac = getAllDocuments().find(
-        (d) => d.type === "facture" && d.sourceDevisId === doc.id,
-      );
+      const existingFac = _finalInvoiceOf(getAllDocuments(), doc.id);
       if (linkedContracts.length === 0 && !existingFac) {
         const todayISO = formatDateYMD(new Date());
         const facture = createInvoiceFromDevis(doc, todayISO);
@@ -15012,9 +15855,7 @@ try { setTimeout(() => maybeOpenDevisAcceptedPlanner(doc), 0); } catch(e) {}
     // Les devis liés à un contrat ne génèrent pas de facture directe ici
     if (linkedContracts.length === 0 && typeof createInvoiceFromDevis === "function") {
       // Anti-doublon : une facture existe déjà pour ce devis ?
-      const existingFac = getAllDocuments().find(
-        (d) => d.type === "facture" && d.sourceDevisId === doc.id,
-      );
+      const existingFac = _finalInvoiceOf(getAllDocuments(), doc.id);
 
       if (existingFac) {
         showConfirmDialog({
@@ -15132,8 +15973,10 @@ function generateFacturXXML(doc) {
 
   let lineXml = "";
   prest.forEach((p, i) => {
-    const qty = Number(p.qty || 0) || 0;
-    const price = Number(p.price || 0) || 0;
+    // Un prix négatif est interdit : c'est la quantité qui porte le signe
+    const sign = Number(p.price) < 0 ? -1 : 1;
+    const qty = sign * (Number(p.qty || 0) || 0);
+    const price = sign * (Number(p.price || 0) || 0);
     const lineTotal = Number(p.total != null ? p.total : qty * price) || 0;
     lineXml += `
     <ram:IncludedSupplyChainTradeLineItem>
@@ -15180,7 +16023,7 @@ function generateFacturXXML(doc) {
   </rsm:ExchangedDocumentContext>
   <rsm:ExchangedDocument>
     <ram:ID>${_fxEsc(doc.number || "")}</ram:ID>
-    <ram:TypeCode>380</ram:TypeCode>
+    <ram:TypeCode>${doc.isAcompte ? 386 : 380}</ram:TypeCode>
     <ram:IssueDateTime>
       <udt:DateTimeString format="102">${dateISO}</udt:DateTimeString>
     </ram:IssueDateTime>
@@ -15296,7 +16139,7 @@ function exportFacturesCSV() {
     "Numero;Date;Client;MontantHT;TVA;MontantTotal;Statut;DateReglement;ModeReglement\n";
   docs.forEach((d) => {
     const dateStr = d.date ? new Date(d.date).toLocaleDateString("fr-FR") : "";
-    const statut = d.paid ? "Facture payée" : "Non payée";
+    const statut = d.isAvoir ? "Avoir" : isInvoiceCancelled(d) ? "Annulée par avoir" : d.paid ? "Facture payée" : "Non payée";
     const dateReg = d.paymentDate
       ? new Date(d.paymentDate).toLocaleDateString("fr-FR")
       : d.paid && d.date
@@ -16406,6 +17249,17 @@ function buildBillingPlanLine(pr) {
 
 // ================== IMPRESSION / PDF ==================
 
+// Conditions de règlement : remplace « aucun acompte » quand il y en a un
+function _withAcompteTerms(terms, doc) {
+  const none = "Aucun acompte demandé sauf mention contraire.\n";
+  if (doc.type === "devis" && Number(doc.acompteRate) > 0) {
+    const amount = _round2(((Number(doc.totalTTC) || 0) * doc.acompteRate) / 100);
+    return terms.replace(none,
+      `Acompte de ${String(doc.acompteRate).replace(".", ",")} % à la commande, soit ${_fmtEUR(amount)}. Solde à réception de la facture finale.\n`);
+  }
+  return (doc.prestations || []).some((p) => p && p.kind === "acompte_deduit") ? terms.replace(none, "") : terms;
+}
+
 function openPrintable(id, previewOnly) {
   const targetId = id || currentDocumentId;
   if (!targetId) {
@@ -16457,8 +17311,11 @@ function openPrintable(id, previewOnly) {
   );
 
   const isDevis = doc.type === "devis";
-  const isPaidInvoice = !isDevis && doc.paid;
-  const isUnpaidInvoice = !isDevis && !doc.paid;
+  const isAvoir = !!doc.isAvoir;
+  const cancelled = !isDevis && isInvoiceCancelled(doc);
+  const docTitle = isDevis ? "Devis" : isAvoir ? "Avoir" : doc.isAcompte ? "Facture d’acompte" : "Facture";
+  const isPaidInvoice = !isDevis && !isAvoir && doc.paid;
+  const isOpenInvoice = !isDevis && !isAvoir && !doc.paid;
 
   const titleColor = isDevis ? "#1a74d9" : doc.paid ? "#1b5e20" : "#1a74d9";
 
@@ -16616,6 +17473,8 @@ items.push(
   let totalLabel = "";
   if (isDevis) {
     totalLabel = "Montant total :";
+  } else if (isAvoir) {
+    totalLabel = "MONTANT DE L’AVOIR :";
   } else if (tvaRate === 0) {
     totalLabel = doc.paid ? "NET PAYÉ :" : "NET À PAYER :";
   } else {
@@ -16634,12 +17493,12 @@ items.push(
     </tr>
   `;
 
-  if (discountAmountDoc > 0 && discountRateDoc > 0) {
+  if (discountAmountDoc && discountRateDoc > 0) {
     const rateLabel = discountRateDoc.toFixed(2).replace(/\.00$/, "");
     totalsRows += `
       <tr>
         <td>Réduction (${rateLabel} %) :</td>
-        <td class="text-right">- ${discountAmountText}</td>
+        <td class="text-right">${isAvoir ? formatEuroFR(-discountAmountDoc) : "- " + discountAmountText}</td>
       </tr>
     `;
   }
@@ -16659,6 +17518,26 @@ items.push(
       <td class="text-right">${totalTTCText}</td>
     </tr>
   `;
+
+  if (!isDevis && !isAvoir && doc.creditedAmount > 0) {
+    totalsRows += `
+    <tr>
+      <td>Avoir ${escapeHtml(doc.avoirNumbers || "")} :</td>
+      <td class="text-right">- ${formatEuroFR(doc.creditedAmount)}</td>
+    </tr>
+    ${doc.paid ? "" : `<tr class="grand-total">
+      <td>RESTE À PAYER :</td>
+      <td class="text-right">${formatEuroFR(invoiceDue(doc))}</td>
+    </tr>`}`;
+  }
+
+  const avoirHtml = isAvoir ? `
+      <div class="conditions-block">
+        <div class="conditions-title">Facture concernée</div>
+        <p>Cet avoir ${doc.avoirFull ? "annule en totalité" : "vient en déduction de"} la facture N° ${escapeHtml(doc.avoirForNumber)}${doc.avoirForDate ? " du " + _fmtDateFRSafe(doc.avoirForDate) : ""}.</p>
+        ${doc.avoirMotif ? `<p>Motif : ${escapeHtml(doc.avoirMotif)}</p>` : ""}
+        ${doc.deducted ? "" : `<p>Remboursé ${{ especes: "en espèces", cb: "par carte bancaire", virement: "par virement", cheque: "par chèque" }[doc.paymentMode] || ""} le ${_fmtDateFRSafe(doc.paymentDate)}.</p>`}
+      </div>` : "";
 
   const dateStr = doc.date
     ? new Date(doc.date).toLocaleDateString("fr-FR")
@@ -16698,7 +17577,7 @@ items.push(
   }
 
   let ribHtml = "";
-  if (!isDevis && !doc.paid) {
+  if (isOpenInvoice && !cancelled) {
     ribHtml = `
       <div class="rib-block">
         <div class="rib-title">Coordonnées bancaires pour virement</div>
@@ -16775,7 +17654,7 @@ const TERMS_SYNDIC =
 
     const devisConditions =
       (billingLine ? "Mode de facturation : " + billingLine + "\n\n" : "") +
-      (isSyndic ? TERMS_SYNDIC : TERMS_PARTICULIER);
+      _withAcompteTerms(isSyndic ? TERMS_SYNDIC : TERMS_PARTICULIER, doc);
 
     // ✅ Notes / conditions personnalisées saisies dans le formulaire
     //    (avant, elles étaient ignorées sur les devis).
@@ -16794,7 +17673,7 @@ const TERMS_SYNDIC =
     let notesText = doc.notes || "";
 // ✅ Si aucune note enregistrée, on met les conditions par défaut
 if (!notesText || !String(notesText).trim()) {
-  notesText = isSyndic ? TERMS_SYNDIC : TERMS_PARTICULIER;
+  notesText = _withAcompteTerms(isSyndic ? TERMS_SYNDIC : TERMS_PARTICULIER, doc);
 }
 
     if (doc.paid && notesText) {
@@ -16930,7 +17809,7 @@ const html = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${isDevis ? "Devis " : "Facture "}${doc.number}</title>
+  <title>${docTitle} ${doc.number}</title>
   <style>
     *{margin:0;padding:0;box-sizing:border-box;}
 
@@ -17263,7 +18142,7 @@ const html = `<!DOCTYPE html>
   <!-- Barre retour (masquée à l'impression) -->
   <div class="print-back-bar">
     <button class="print-back-btn" onclick="window.close()">← Retour</button>
-    <span class="print-back-label">${isDevis ? "Devis " : "Facture "}${doc.number} — ${escapeHtml(doc.clientName || "")}</span>
+    <span class="print-back-label">${docTitle} ${doc.number} — ${escapeHtml(doc.clientName || "")}</span>
   </div>
 
   <div class="page">
@@ -17286,7 +18165,7 @@ const html = `<!DOCTYPE html>
 
       <div class="doc-header-center">
         <h2 style="color:${titleColor};">
-          <span class="doc-title-main">${isDevis ? "DEVIS" : "FACTURE"}</span>
+          <span class="doc-title-main">${docTitle.toUpperCase()}</span>
           <span class="doc-title-number">N° ${doc.number}</span>
         </h2>
 
@@ -17356,7 +18235,9 @@ const html = `<!DOCTYPE html>
       ${
         isDevis
           ? signatureClientHTML
-          : isUnpaidInvoice
+          : isAvoir
+            ? avoirHtml
+          : isOpenInvoice
             ? `
               ${ribHtml}
               ${notesHtml}
@@ -18030,7 +18911,7 @@ function renderActivitySplit() {
     const amt = Number(f.totalTTC) || 0;
     const cat = _docActivityCategory(f);
     acc[cat].amt += amt;
-    acc[cat].cnt += 1;
+    if (!f.isAvoir && !isInvoiceCancelled(f)) acc[cat].cnt += 1;
   });
 
   const total = acc.piscine.amt + acc.clim.amt + acc.autre.amt;
@@ -18083,8 +18964,8 @@ function renderProOverview() {
       if (d.paid) {
         const ref = String(d.paymentDate || d.date || "").slice(0, 10);
         if (ref.startsWith(year)) { yearPaid += amt; if (ref.startsWith(ym)) monthPaid += amt; }
-      } else if (amt > 0) {
-        unpaidTotal += amt; unpaidCount += 1;
+      } else if (invoiceDue(d) > 0) {
+        unpaidTotal += invoiceDue(d); unpaidCount += 1;
       }
     });
     _set("proCaMonth", fmt(monthPaid));
@@ -18132,8 +19013,7 @@ function renderProOverview() {
     if (relEl) {
       const byClient = {};
       docs.forEach((d) => {
-        if (!d || d.type !== "facture" || d.paid) return;
-        const amt = Number(d.totalTTC) || 0;
+        const amt = invoiceDue(d);
         if (!amt) return;
         const nm = (d.client && d.client.name) || d.clientName || "Client";
         byClient[nm] = (byClient[nm] || 0) + amt;
@@ -18185,6 +19065,8 @@ function refreshHomeStats() {
 
   // 📦 Matériel : un devis clôturé fait disparaître ses lignes tout de suite
   try { renderMaterielList(); } catch (e) { console.error("Matériel :", e); }
+
+  renderHomeReminders();
 
   // 📱 Vue d'ensemble PRO (iPhone)
   if (typeof renderProOverview === "function") {
@@ -18268,12 +19150,9 @@ function refreshHomeStats() {
 
   // ========= FACTURES =========
   const factures = docs.filter((d) => d.type === "facture");
-  const unpaid = factures.filter((f) => !f.paid);
+  const unpaid = factures.filter(isUnpaidInvoice);
 
-  const unpaidAmount = unpaid.reduce((sum, f) => {
-    const val = Number(f.totalTTC || 0);
-    return sum + (isNaN(val) ? 0 : val);
-  }, 0);
+  const unpaidAmount = unpaid.reduce((sum, f) => sum + invoiceDue(f), 0);
 
   const elInvCount = document.getElementById("dashInvoiceCount");
   const elInvUnpaid = document.getElementById("dashInvoiceUnpaid");
@@ -18305,7 +19184,7 @@ function refreshHomeStats() {
     today.setHours(0, 0, 0, 0);
 
     unpaid.forEach((f) => {
-      const val = Number(f.totalTTC || 0) || 0;
+      const val = invoiceDue(f);
 
       const due = _dueDateFromInvoice(f, DELAI_REGLEMENT_JOURS);
 
@@ -18375,7 +19254,7 @@ factures.forEach((f) => {
       }
     }
   } else {
-    caUnpaid += val;
+    caUnpaid += invoiceDue(f);
   }
 });
 
@@ -20672,7 +21551,7 @@ function closeDevisAndAutoInvoice(devisId){
 
   // ✅ 3) Eviter doublon facture
   const docs = getAllDocuments();
-  const already = docs.find(d => d.type === "facture" && d.sourceDevisId === devisId);
+  const already = _finalInvoiceOf(docs, devisId);
   if (already) {
     try { renderPlanningSidebar(); } catch(e){}
     return;
@@ -21231,6 +22110,9 @@ function maybeForceDevisInsteadOfSavingInvoice(invoiceDraft) {
 
   // ✅ Dispense de devis cochée (client récurrent facturé directement) → on autorise
   if (invoiceDraft._noDevisRequired) return false;
+
+  // ✅ Facture (ou acompte) issue d'un devis : le devis existe déjà
+  if (invoiceDraft.sourceDevisId || invoiceDraft.isAcompte) return false;
 
   // ✅ Facture issue d'un CONTRAT validé → le contrat tient lieu d'accord,
   //    pas besoin de devis obligatoire. On laisse modifier librement.
@@ -23657,7 +24539,7 @@ function _offerContractRepricing(before, after) {
   if (!priceChanged && !planChanged) return;
 
   const isTarget = (d) =>
-    d && d.type === "facture" && d.contractId === after.id && !d.paid &&
+    d && d.type === "facture" && d.contractId === after.id && !d.paid && !(d.creditedAmount > 0) &&
     Array.isArray(d.prestations) && d.prestations.length === 1 &&
     ["contrat_echeance", "contrat_echeance_initiale"].includes(d.prestations[0].kind);
 
@@ -24237,7 +25119,7 @@ function createTerminationInvoiceForContract(contract) {
   const docs = getAllDocuments();
   const alreadyBilledHT = docs
     .filter((d) => d.type === "facture" && d.contractId === contract.id)
-    .reduce((sum, d) => sum + (Number(d.subtotal) || 0), 0);
+    .reduce((sum, d) => sum + (isInvoiceCancelled(d) ? 0 : Number(d.subtotal) || 0), 0);
 
   // 6) Solde à facturer
   const remainingHT = Math.max(0, htDue - alreadyBilledHT);
@@ -24351,7 +25233,7 @@ function createTerminationInvoiceSimple(contract) {
   const docs = getAllDocuments();
   const alreadyBilledHT = docs
     .filter((d) => d.type === "facture" && d.contractId === contract.id)
-    .reduce((sum, d) => sum + (Number(d.subtotal) || 0), 0);
+    .reduce((sum, d) => sum + (isInvoiceCancelled(d) ? 0 : Number(d.subtotal) || 0), 0);
 
   const remainingHT = Math.max(0, totalContractHT - alreadyBilledHT);
   if (remainingHT <= 0) return null;
@@ -26345,6 +27227,9 @@ function buildContractSchedule(contract) {
       if (inv.paid) {
         r.status = "Payée";
         r.statusType = "paid";
+      } else if (isInvoiceCancelled(inv)) {
+        r.status = "Annulée (avoir)";
+        r.statusType = "forecast";
       } else {
         r.status = "À payer";
         r.statusType = "due";
@@ -27529,10 +28414,10 @@ function renderClientsFollowup() {
 
   const docs = getAllDocuments() || [];
   const factures = docs.filter((d) => d.type === "facture");
-  const unpaid = factures.filter((f) => !f.paid);
+  const unpaid = factures.filter(isUnpaidInvoice);
 
   // 💰 Total de TOUTES les factures à payer (pas seulement le top 10 affiché)
-  const totalUnpaid = unpaid.reduce((s, f) => s + (Number(f.totalTTC) || 0), 0);
+  const totalUnpaid = unpaid.reduce((s, f) => s + invoiceDue(f), 0);
   const totalEl = document.getElementById("followupTotalValue");
   if (totalEl) {
     totalEl.textContent = unpaid.length
@@ -27550,7 +28435,7 @@ function renderClientsFollowup() {
     const name = (f?.client?.name || "").trim();
     if (!name) return;
 
-    const amount = Number(f.totalTTC || 0);
+    const amount = invoiceDue(f);
     const lateMonths = _lateMonthsFromInvoiceDate(
       f,
       typeof DELAI_REGLEMENT_JOURS !== "undefined" ? DELAI_REGLEMENT_JOURS : 30,
@@ -28369,7 +29254,7 @@ function computeDashboardExtended() {
   const MOIS_COURT = ["Jan","Fév","Mar","Avr","Mai","Jun","Jul","Aoû","Sep","Oct","Nov","Déc"];
   const monthCounts = {};
   factures.forEach(f => {
-    if (!f.date) return;
+    if (!f.date || f.isAvoir) return;
     const d = new Date(f.date + "T00:00:00");
     if (isNaN(d.getTime())) return;
     const key = `${d.getFullYear()}-${d.getMonth()}`;
@@ -28416,7 +29301,7 @@ function computeDashboardExtended() {
   // 🛒 Panier moyen (montant moyen d'une facture)
   if (el("dashAvgBasket")) {
     if (factures.length > 0) {
-      const avg = factures.reduce((s, f) => s + Number(f.totalTTC || 0), 0) / factures.length;
+      const avg = factures.reduce((s, f) => s + Number(f.totalTTC || 0), 0) / Math.max(1, factures.filter((f) => !f.isAvoir && !isInvoiceCancelled(f)).length);
       el("dashAvgBasket").textContent = _fmt(avg);
     } else {
       el("dashAvgBasket").textContent = "–";
@@ -28463,10 +29348,10 @@ function _buildClientStatsData() {
     const date = d.date || "";
 
     if (d.type === "facture") {
-      entry.factures++;
+      if (!d.isAvoir) entry.factures++;
       entry.ca += ttc;
       if (d.paid) entry.paid += ttc;
-      else entry.unpaid += ttc;
+      else entry.unpaid += invoiceDue(d);
     } else if (d.type === "devis") {
       entry.devis++;
       if (d.status === "accepte") entry.devisAccepted++;

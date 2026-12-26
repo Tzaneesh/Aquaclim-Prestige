@@ -182,6 +182,9 @@
   <div class="dashboard">
     <h2 class="dashboard-title">Vue d’ensemble</h2>
 
+    <!-- 🔔 Rappels : Urssaf et entretiens clim (iPhone et PC) -->
+    <div id="homeReminders" class="home-reminders"></div>
+
     <!-- 📱 Vue d'ensemble PRO (iPhone uniquement) -->
     <div id="proOverview" class="pro-overview">
       <!-- Bloc CA -->
@@ -1319,6 +1322,8 @@
           <label>Valable jusqu’au</label>
           <input type="date" id="validityDate" onchange="onValidityChange()">
           <div id="devisStatusInfo" class="devis-status-info"></div>
+          <label for="acompteRate" style="margin-top:12px;">Acompte à la commande (%)</label>
+          <input type="number" id="acompteRate" min="0" max="100" step="1" inputmode="decimal" placeholder="Vide = pas d'acompte">
         </div>
       </div>
 
@@ -1585,6 +1590,7 @@
           <div>
             <label>Charges URSSAF (%)</label>
             <input type="number" id="margeRate" step="0.1" min="0" value="21.2" oninput="computeMargeNette()">
+            <small id="margeRateHint"></small>
           </div>
           <div>
             <label>Impôts (%)</label>
