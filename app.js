@@ -1485,6 +1485,14 @@ db.collection("config").doc("companySettings").onSnapshot((doc) => {
     }
   }
 
+  // 🔄 📦 Matériel à commander synchronisé entre appareils
+  if (Array.isArray(data.materielACommander)) {
+    try {
+      localStorage.setItem("materielACommander", JSON.stringify(data.materielACommander));
+      if (typeof renderMaterielList === "function") renderMaterielList();
+    } catch (e) {}
+  }
+
   applyCompanySettingsToUI(data);
   fillCompanySettingsForm();
 
@@ -4484,6 +4492,72 @@ function _saveAcreSettings() {
     if (en2) localStorage.setItem("acreEnd", en2.value || "");
   } catch (e) {}
   if (typeof renderCAReport === "function") renderCAReport();
+}
+
+// ======================= 📦 MATÉRIEL À COMMANDER =======================
+function getMateriel() {
+  try {
+    return JSON.parse(localStorage.getItem("materielACommander") || "[]") || [];
+  } catch (e) {
+    return [];
+  }
+}
+function saveMateriel(list) {
+  try {
+    localStorage.setItem("materielACommander", JSON.stringify(list));
+  } catch (e) {}
+  // 🔄 Synchro multi-appareils via le doc config (comme la signature)
+  try {
+    if (db) {
+      db.collection("config").doc("companySettings")
+        .set({ materielACommander: list }, { merge: true }).catch(() => {});
+    }
+  } catch (e) {}
+  renderMaterielList();
+}
+function renderMaterielList() {
+  const ul = document.getElementById("materielList");
+  const empty = document.getElementById("materielEmpty");
+  if (!ul) return;
+  const list = getMateriel();
+  ul.innerHTML = "";
+  if (!list.length) {
+    if (empty) empty.style.display = "block";
+    return;
+  }
+  if (empty) empty.style.display = "none";
+  list.forEach((it) => {
+    const li = document.createElement("li");
+    li.className = "materiel-item" + (it.done ? " done" : "");
+    li.innerHTML =
+      `<label class="materiel-check"><input type="checkbox" ${it.done ? "checked" : ""} onchange="toggleMateriel('${it.id}')"><span>${escapeHtml(it.text)}</span></label>` +
+      `<button type="button" class="materiel-del" title="Supprimer" onclick="removeMateriel('${it.id}')">✖</button>`;
+    ul.appendChild(li);
+  });
+}
+function addMateriel() {
+  const inp = document.getElementById("materielInput");
+  if (!inp) return;
+  const text = (inp.value || "").trim();
+  if (!text) return;
+  const list = getMateriel();
+  list.push({
+    id: "mat-" + Date.now() + "-" + Math.floor(Math.random() * 1000),
+    text: text,
+    done: false,
+  });
+  inp.value = "";
+  saveMateriel(list);
+  inp.focus();
+}
+function toggleMateriel(id) {
+  const list = getMateriel();
+  const it = list.find((x) => x.id === id);
+  if (it) it.done = !it.done;
+  saveMateriel(list);
+}
+function removeMateriel(id) {
+  saveMateriel(getMateriel().filter((x) => x.id !== id));
 }
 
 /**
@@ -10324,6 +10398,91 @@ const totalTTC = subtotalAfterDiscount + tvaAmount;
 
   currentDocumentId = doc.id;
   try { loadDocumentsList(); } catch (e) { console.error("loadDocumentsList après save:", e); }
+
+  // 👤 Propose de mettre à jour (ou créer) la fiche client si le doc diffère
+  try { maybeUpdateClientFromDoc(doc); } catch (e) {}
+}
+
+// 👤 Compare le client du document à sa fiche ; propose MAJ (jamais d'écrasement
+// silencieux ; un champ vide dans le doc n'efface jamais la fiche). Client inconnu → proposer de l'ajouter.
+function maybeUpdateClientFromDoc(doc) {
+  if (!doc || !doc.client || !doc.client.name) return;
+  const name = String(doc.client.name).trim();
+  if (!name) return;
+
+  const clients = (typeof getClients === "function") ? getClients() : [];
+  const existing = clients.find(
+    (c) => (c.name || "").trim().toLowerCase() === name.toLowerCase(),
+  );
+
+  const fields = [
+    ["civility", "Civilité", doc.client.civility],
+    ["address", "Adresse", doc.client.address],
+    ["phone", "Téléphone", doc.client.phone],
+    ["email", "Email", doc.client.email],
+    ["siret", "SIRET", doc.client.siret],
+    ["siteAddress", "Adresse d'intervention", doc.siteAddress],
+  ];
+
+  // --- Client inconnu → proposer de l'ajouter ---
+  if (!existing) {
+    showConfirmDialog({
+      title: "Nouveau client",
+      message: `« ${name} » n'est pas encore dans ta base clients.\nL'ajouter maintenant ?`,
+      confirmLabel: "Ajouter le client",
+      cancelLabel: "Non",
+      variant: "info",
+      icon: "👤",
+      onConfirm: () => {
+        const tmp = {
+          civility: doc.client.civility || "",
+          name: name,
+          address: doc.client.address || "",
+          phone: doc.client.phone || "",
+          email: doc.client.email || "",
+          siret: doc.client.siret || "",
+          siteAddress: doc.siteAddress || "",
+        };
+        const id = (typeof getClientDocId === "function") ? getClientDocId(tmp) : ("cli-" + Date.now());
+        const obj = { ...tmp, id };
+        clients.push(obj);
+        if (typeof saveClients === "function") saveClients(clients);
+        if (typeof saveSingleClientToFirestore === "function") saveSingleClientToFirestore(obj);
+        if (typeof refreshClientDatalist === "function") refreshClientDatalist();
+        if (typeof showToast === "function") showToast("Client ajouté à la base", "success");
+      },
+    });
+    return;
+  }
+
+  // --- Client connu → détecter les différences (seules les valeurs NON VIDES du doc) ---
+  const changes = [];
+  fields.forEach(([key, label, docVal]) => {
+    const dv = String(docVal || "").trim();
+    const cv = String(existing[key] || "").trim();
+    if (dv && dv !== cv) changes.push({ key, label, from: cv, to: dv });
+  });
+  if (!changes.length) return;
+
+  const detail = changes
+    .map((c) => `• ${c.label} : ${c.from || "(vide)"} → ${c.to}`)
+    .join("\n");
+
+  showConfirmDialog({
+    title: "Mettre à jour la fiche client ?",
+    message: `La fiche de ${name} diffère de ce document :\n\n${detail}\n\nMettre à jour la fiche ?`,
+    confirmLabel: "Mettre à jour",
+    cancelLabel: "Non, garder la fiche",
+    variant: "warning",
+    icon: "✏️",
+    onConfirm: () => {
+      changes.forEach((c) => { existing[c.key] = c.to; });
+      if (typeof saveClients === "function") saveClients(clients);
+      if (typeof saveSingleClientToFirestore === "function") saveSingleClientToFirestore(existing);
+      if (typeof refreshClientDatalist === "function") refreshClientDatalist();
+      if (typeof showToast === "function") showToast("Fiche client mise à jour", "success");
+    },
+  });
 }
 
 
@@ -17085,6 +17244,108 @@ function renderActivitySplit() {
   setVal("asplitAutreVal", pAutre, acc.autre);
 }
 
+// ======================= 📱 VUE D'ENSEMBLE PRO (iPhone) =======================
+function renderProOverview() {
+  const root = document.getElementById("proOverview");
+  if (!root) return;
+  const fmt = (typeof formatEuro === "function") ? formatEuro : (v) => (Math.round(v || 0) + " €");
+  const esc = (typeof escapeHtml === "function") ? escapeHtml : (s) => String(s == null ? "" : s);
+  const _set = (id, txt) => { const e = document.getElementById(id); if (e) e.textContent = txt; };
+
+  let docs = [];
+  try { docs = (typeof getAllDocuments === "function") ? getAllDocuments() : []; } catch (e) { docs = []; }
+
+  // ---- 💰 CA (encaissé = factures payées, par date de paiement) ----
+  try {
+    const now = new Date();
+    const year = String(now.getFullYear());
+    const ym = year + "-" + String(now.getMonth() + 1).padStart(2, "0");
+    let monthPaid = 0, yearPaid = 0, unpaidTotal = 0, unpaidCount = 0;
+    docs.forEach((d) => {
+      if (!d || d.type !== "facture") return;
+      const amt = Number(d.totalTTC) || 0;
+      if (d.paid) {
+        const ref = String(d.paymentDate || d.date || "").slice(0, 10);
+        if (ref.startsWith(year)) { yearPaid += amt; if (ref.startsWith(ym)) monthPaid += amt; }
+      } else if (amt > 0) {
+        unpaidTotal += amt; unpaidCount += 1;
+      }
+    });
+    _set("proCaMonth", fmt(monthPaid));
+    _set("proCaYear", fmt(yearPaid));
+    const u = document.getElementById("proCaUnpaid");
+    if (u) {
+      if (unpaidTotal > 0) {
+        u.textContent = "🔴 " + fmt(unpaidTotal) + " impayé" + (unpaidCount > 1 ? "s" : "") + " (" + unpaidCount + ")";
+        u.className = "pro-ca-unpaid has-unpaid";
+      } else {
+        u.textContent = "✅ Tout est encaissé";
+        u.className = "pro-ca-unpaid";
+      }
+    }
+  } catch (e) {}
+
+  // ---- 📅 Agenda aujourd'hui + demain ----
+  try {
+    const agEl = document.getElementById("proAgenda");
+    if (agEl && typeof computeDayAgenda === "function") {
+      const toISO = (d) => (typeof formatDateYMD === "function") ? formatDateYMD(d) : d.toISOString().slice(0, 10);
+      const today = new Date();
+      const tmr = new Date(); tmr.setDate(tmr.getDate() + 1);
+      const listToday = computeDayAgenda(toISO(today)) || [];
+      const listTmr = computeDayAgenda(toISO(tmr)) || [];
+      const dayHTML = (label, items) => {
+        let h = `<div class="pro-ag-day">${label}</div>`;
+        if (!items.length) return h + `<div class="pro-ag-empty">Rien de prévu</div>`;
+        items.forEach((it) => {
+          h += `<div class="pro-ag-item${it.isDone ? " done" : ""}">` +
+            (it.time ? `<span class="pro-ag-time">${esc(it.time)}</span>` : ``) +
+            `<span class="pro-ag-svc">${esc(it.service || "Intervention")}</span>` +
+            (it.clientName ? `<span class="pro-ag-cli">${esc(it.clientName)}</span>` : ``) +
+            `</div>`;
+        });
+        return h;
+      };
+      agEl.innerHTML = dayHTML("Aujourd'hui", listToday) + dayHTML("Demain", listTmr);
+    }
+  } catch (e) {}
+
+  // ---- 🔴 À encaisser : top 3 clients avec le plus d'impayé ----
+  try {
+    const relEl = document.getElementById("proRelance");
+    if (relEl) {
+      const byClient = {};
+      docs.forEach((d) => {
+        if (!d || d.type !== "facture" || d.paid) return;
+        const amt = Number(d.totalTTC) || 0;
+        if (!amt) return;
+        const nm = (d.client && d.client.name) || d.clientName || "Client";
+        byClient[nm] = (byClient[nm] || 0) + amt;
+      });
+      const arr = Object.keys(byClient)
+        .map((nm) => ({ nm, amt: byClient[nm] }))
+        .sort((a, b) => b.amt - a.amt)
+        .slice(0, 3);
+      if (!arr.length) {
+        relEl.innerHTML = `<div class="pro-ag-empty">Aucune facture impayée 👍</div>`;
+      } else {
+        relEl.innerHTML = arr.map((x) =>
+          `<div class="pro-rel-item"><span class="pro-rel-cli">${esc(x.nm)}</span><span class="pro-rel-amt">${fmt(x.amt)}</span></div>`
+        ).join("");
+      }
+    }
+  } catch (e) {}
+
+  // ---- 📄 Devis en attente ----
+  try {
+    const enAttente = docs.filter((d) => d && d.type === "devis" && (!d.status || d.status === "en_attente"));
+    const cnt = enAttente.length;
+    const sum = enAttente.reduce((s, d) => s + (Number(d.totalTTC) || 0), 0);
+    _set("proDevisCount", cnt + (cnt > 1 ? " devis" : " devis"));
+    _set("proDevisAmount", cnt ? "· " + fmt(sum) : "· aucun en attente");
+  } catch (e) {}
+}
+
 function refreshHomeStats() {
   // Sécu : si pas de dashboard sur la page, on ne fait rien
   if (!document.getElementById("homeView")) return;
@@ -17104,6 +17365,11 @@ function refreshHomeStats() {
   // ⚖️ Répartition d'activité Piscine / Climatisation
   if (typeof renderActivitySplit === "function") {
     try { renderActivitySplit(); } catch (e) {}
+  }
+
+  // 📱 Vue d'ensemble PRO (iPhone)
+  if (typeof renderProOverview === "function") {
+    try { renderProOverview(); } catch (e) {}
   }
 
   const docs = typeof getAllDocuments === "function" ? getAllDocuments() : [];
@@ -26610,6 +26876,8 @@ if (typeof refreshMicroTVAState === "function") {
   // ✅ 3) Sidebar
   try { renderPlanningSidebar(); } catch(e){ console.error("SIDEBAR ERROR:", e); }
 
+  // 📦 Liste "Matériel à commander"
+  try { renderMaterielList(); } catch(e){}
 
 };
 

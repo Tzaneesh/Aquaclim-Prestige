@@ -182,6 +182,43 @@
   <div class="dashboard">
     <h2 class="dashboard-title">Vue d’ensemble</h2>
 
+    <!-- 📱 Vue d'ensemble PRO (iPhone uniquement) -->
+    <div id="proOverview" class="pro-overview">
+      <!-- Bloc CA -->
+      <div class="pro-block pro-block--ca" onclick="openCAReport()">
+        <div class="pro-block-head">💰 Chiffre d'affaires <span class="pro-chevron">›</span></div>
+        <div class="pro-ca-grid">
+          <div class="pro-ca-cell">
+            <div class="pro-num" id="proCaMonth">–</div>
+            <div class="pro-lbl">encaissé ce mois</div>
+          </div>
+          <div class="pro-ca-cell">
+            <div class="pro-num" id="proCaYear">–</div>
+            <div class="pro-lbl">encaissé cette année</div>
+          </div>
+        </div>
+        <div class="pro-ca-unpaid" id="proCaUnpaid">–</div>
+      </div>
+
+      <!-- Bloc Agenda -->
+      <div class="pro-block pro-block--agenda" onclick="_mbnActivate('planning'); showHome(); setTimeout(()=>{ document.querySelector('.planning-card')?.scrollIntoView({behavior:'smooth',block:'start'}); },150)">
+        <div class="pro-block-head">📅 Aujourd'hui & demain <span class="pro-chevron">›</span></div>
+        <div id="proAgenda" class="pro-agenda"></div>
+      </div>
+
+      <!-- Bloc À encaisser -->
+      <div class="pro-block pro-block--relance" onclick="openFromHome('facture')">
+        <div class="pro-block-head">🔴 À encaisser <span class="pro-chevron">›</span></div>
+        <div id="proRelance" class="pro-relance"></div>
+      </div>
+
+      <!-- Bloc Devis en attente -->
+      <div class="pro-block pro-block--devis" onclick="openFromHome('devis')">
+        <div class="pro-block-head">📄 Devis en attente <span class="pro-chevron">›</span></div>
+        <div class="pro-devis-line"><span class="pro-num" id="proDevisCount">–</span><span class="pro-devis-amount" id="proDevisAmount"></span></div>
+      </div>
+    </div>
+
     <div class="dashboard-grid">
 
       <!-- 📄 Devis -->
@@ -461,6 +498,19 @@
 
 </div>
 
+</div>
+
+<!-- 📦 Matériel à commander -->
+<div class="card materiel-card">
+  <h2 class="section-title">📦 Matériel à commander</h2>
+  <div class="materiel-add">
+    <input type="text" id="materielInput"
+           placeholder="Ex : 2 cartouches filtre, 1 pompe 0,75 cv…"
+           onkeydown="if(event.key==='Enter'){ event.preventDefault(); addMateriel(); }">
+    <button type="button" class="btn btn-primary btn-small" onclick="addMateriel()">➕ Ajouter</button>
+  </div>
+  <ul id="materielList" class="materiel-list"></ul>
+  <p id="materielEmpty" class="materiel-empty">Rien à commander pour le moment. 👍</p>
 </div>
 
 </div> <!-- fin .dashboard -->

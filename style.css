@@ -2918,6 +2918,164 @@ body.dark-mode .ca-row--total td {
   background: #1f2937;
   border-top-color: #3a3a5c;
 }
+
+/* 📦 Matériel à commander */
+.materiel-add { display: flex; gap: 8px; margin-bottom: 12px; align-items: stretch; }
+.materiel-add input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  font-size: 14px;
+}
+.materiel-add .btn { flex: 0 0 auto !important; width: auto !important; white-space: nowrap; }
+.materiel-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.materiel-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  background: #f8fafc;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+}
+.materiel-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  font-size: 14px;
+  color: #1f2937;
+  flex: 1;
+}
+.materiel-check input { width: 18px; height: 18px; flex: 0 0 auto; }
+.materiel-item.done .materiel-check span { text-decoration: line-through; color: #9ca3af; }
+.materiel-del {
+  background: none;
+  border: none;
+  color: #ef4444;
+  font-size: 16px;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 6px;
+  flex: 0 0 auto;
+}
+.materiel-del:hover { background: #fee2e2; }
+.materiel-empty { color: #94a3b8; font-size: 13px; margin: 4px 0; }
+body.dark-mode .materiel-item { background: #252540; border-color: #3a3a5c; }
+body.dark-mode .materiel-check { color: #e5e7eb; }
+body.dark-mode .materiel-add input { background: #252540; border-color: #3a3a5c; color: #e5e7eb; }
+
+/* ============================================================
+   📱 VUE D'ENSEMBLE PRO — iPhone uniquement (masquée sur PC)
+   ============================================================ */
+.pro-overview { display: none; }
+
+.pro-block {
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 16px;
+  padding: 14px 16px;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.pro-block:active { transform: scale(0.99); }
+.pro-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 14px;
+  font-weight: 700;
+  color: #475569;
+  margin-bottom: 10px;
+}
+.pro-chevron { color: #cbd5e1; font-size: 20px; font-weight: 400; }
+.pro-num { font-size: 26px; font-weight: 800; line-height: 1.1; color: #0f172a; }
+
+/* Bloc CA */
+.pro-ca-grid { display: flex; gap: 12px; }
+.pro-ca-cell { flex: 1; }
+.pro-block--ca .pro-num { color: #16a34a; }
+.pro-lbl { font-size: 11px; color: #94a3b8; margin-top: 2px; text-transform: uppercase; letter-spacing: 0.02em; }
+.pro-ca-unpaid {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid #f1f5f9;
+  font-size: 14px;
+  font-weight: 700;
+  color: #16a34a;
+}
+.pro-ca-unpaid.has-unpaid { color: #dc2626; }
+
+/* Bloc Agenda */
+.pro-ag-day {
+  font-size: 11px;
+  font-weight: 800;
+  color: #2563eb;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin: 8px 0 4px;
+}
+.pro-ag-day:first-child { margin-top: 0; }
+.pro-ag-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid #f8fafc;
+  font-size: 14px;
+}
+.pro-ag-item.done { opacity: 0.5; text-decoration: line-through; }
+.pro-ag-time { font-weight: 700; color: #0f172a; min-width: 42px; }
+.pro-ag-svc { font-weight: 600; color: #334155; }
+.pro-ag-cli { color: #64748b; margin-left: auto; text-align: right; }
+.pro-ag-empty { font-size: 13px; color: #94a3b8; padding: 2px 0; }
+
+/* Bloc À encaisser */
+.pro-rel-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 0;
+  border-bottom: 1px solid #f8fafc;
+  font-size: 14px;
+}
+.pro-rel-item:last-child { border-bottom: none; }
+.pro-rel-cli { font-weight: 600; color: #334155; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pro-rel-amt { font-weight: 800; color: #dc2626; flex: 0 0 auto; }
+
+/* Bloc Devis */
+.pro-devis-line { display: flex; align-items: baseline; gap: 10px; }
+.pro-block--devis .pro-num { color: #f59e0b; }
+.pro-devis-amount { font-size: 15px; font-weight: 700; color: #64748b; }
+
+/* Dark mode */
+body.dark-mode .pro-block { background: #1e1e38; border-color: #3a3a5c; }
+body.dark-mode .pro-num { color: #f1f5f9; }
+body.dark-mode .pro-block--ca .pro-num { color: #4ade80; }
+body.dark-mode .pro-block--devis .pro-num { color: #fbbf24; }
+body.dark-mode .pro-ag-time { color: #f1f5f9; }
+body.dark-mode .pro-ag-svc, body.dark-mode .pro-rel-cli { color: #cbd5e1; }
+body.dark-mode .pro-ca-unpaid { border-top-color: #2a2a45; }
+body.dark-mode .pro-ag-item, body.dark-mode .pro-rel-item { border-bottom-color: #2a2a45; }
+
+/* ✅ Affichage iPhone : on montre la vue pro, on masque la vue PC */
+@media (max-width: 600px) {
+  #homeView .pro-overview { display: flex; flex-direction: column; gap: 12px; }
+  #homeView .dashboard-grid,
+  #homeView .dashboard-secondary { display: none !important; }
+}
 body.dark-mode .ca-net-panel {
   background: #1f2e24;
   border-color: #2f5540;
