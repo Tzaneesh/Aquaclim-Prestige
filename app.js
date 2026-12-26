@@ -36,7 +36,7 @@ function addMonths(iso, n) {
   if (!isISO(iso)) return iso;
   const d = new Date(iso + "T00:00:00");
   d.setMonth(d.getMonth() + n);
-  return d.toISOString().slice(0, 10);
+  return formatDateYMD(d);
 }
 
 // Renvoie la date de fin de mois
@@ -45,7 +45,7 @@ function endOfMonthISO(iso) {
   const d = new Date(iso + "T00:00:00");
   d.setMonth(d.getMonth() + 1);
   d.setDate(0);
-  return d.toISOString().slice(0, 10);
+  return formatDateYMD(d);
 }
 
 function compareISO(a, b) {
@@ -1171,12 +1171,103 @@ function saveSyncQueue(queue) {
 
 function enqueueSync(op) {
   const queue = getSyncQueue();
-  queue.push({
-    ...op,
-    ts: Date.now(),
-  });
+  // Une seule opération en attente par fiche : la plus récente l'emporte
+  // (évite une file énorme et des renvois dans le désordre).
+  const i = queue.findIndex(
+    (o) => o && o.collection === op.collection && o.docId === op.docId,
+  );
+  let ts = Date.now();
+  const next = { ...op };
+  if (i >= 0) {
+    const old = queue[i];
+    ts = Math.max(ts, (Number(old.ts) || 0) + 1);
+    if (op.action === "set" && old.action === "set") {
+      next.data = { ...(old.data || {}), ...(op.data || {}) };
+    }
+    queue.splice(i, 1);
+  }
+  next.ts = ts;
+  queue.push(next);
   saveSyncQueue(queue);
   updateOfflineBadge();
+}
+
+// 🛡️ Une copie ancienne ne doit jamais écraser un statut payé/impayé plus récent.
+function _withoutStalePayment(data, cloud) {
+  if (!data || !cloud) return data;
+  const cloudPT = Number(cloud.paidUpdatedAt || 0);
+  const dataPT = Number(data.paidUpdatedAt || 0);
+  const stale = cloudPT > dataPT || (cloudPT === dataPT && !!cloud.paid !== !!data.paid);
+  if (!stale) return data;
+  const copy = { ...data };
+  delete copy.paid;
+  delete copy.paymentMode;
+  delete copy.paymentDate;
+  delete copy.paidUpdatedAt;
+  return copy;
+}
+
+// Le cloud fait foi, MAIS on garde par-dessus ce qui attend encore d'être envoyé
+// (sinon un document créé hors connexion disparaît à la première synchro).
+function _withPendingOps(collection, cloudList) {
+  const ops = getSyncQueue().filter(
+    (o) => o && o.collection === collection && o.docId,
+  );
+  if (!ops.length) return cloudList;
+  const byId = new Map();
+  cloudList.forEach((d) => byId.set(d && d.id ? d.id : {}, d));
+  ops.forEach((o) => {
+    if (o.action === "delete") {
+      byId.delete(o.docId);
+    } else if (o.action === "set" && o.data) {
+      const cloud = byId.get(o.docId);
+      byId.set(o.docId, { ...(cloud || {}), ..._withoutStalePayment(o.data, cloud) });
+    }
+  });
+  return Array.from(byId.values());
+}
+
+// Éléments réellement modifiés entre deux listes (évite de tout renvoyer à chaque fois)
+function _changedItems(previousRaw, list) {
+  const before = new Map();
+  try {
+    (JSON.parse(previousRaw || "[]") || []).forEach((x) => {
+      if (x && x.id) before.set(x.id, JSON.stringify(x));
+    });
+  } catch (e) {}
+  return (list || []).filter((x) => x && x.id && before.get(x.id) !== JSON.stringify(x));
+}
+
+// ✅ Contrôles automatiques (échéances de contrat, devis expirés, doublons de n°) :
+//    uniquement quand les données À JOUR du serveur sont arrivées. Lancés sur une
+//    copie ancienne, ils recréaient des factures ou refusaient des devis acceptés.
+function _cloudDataIsFresh() {
+  return window.__cloudDataFresh === true;
+}
+
+async function _runChecksWhenCloudReady() {
+  if (!db || window.__cloudDataFresh || window.__cloudFreshPending) return;
+  window.__cloudFreshPending = true;
+  try {
+    await Promise.all(
+      ["documents", "contracts"].map((c) => db.collection(c).get({ source: "server" })),
+    );
+    // on laisse les écouteurs ranger les données reçues
+    await new Promise((r) => setTimeout(r, 1200));
+    window.__cloudDataFresh = true;
+    _runDataChecks();
+  } catch (e) {
+    console.warn("Contrôles automatiques reportés (serveur injoignable) :", e?.code || e);
+  } finally {
+    window.__cloudFreshPending = false;
+  }
+}
+
+function _runDataChecks() {
+  if (!_cloudDataIsFresh()) return;
+  try { fixDuplicateInvoiceNumbers(); } catch (e) { console.error(e); }
+  try { checkExpiredDevis(); } catch (e) { console.error(e); }
+  try { checkScheduledInvoices(); } catch (e) { console.error(e); }
 }
 
 /**
@@ -1217,38 +1308,50 @@ function updateOfflineBadge() {
 /**
  * Rejoue la file d’attente vers Firestore
  */
+let _syncQueueRunning = false;
+
 async function processSyncQueue() {
   if (!db || !navigator.onLine) {
     updateOfflineBadge();
     return;
   }
+  if (_syncQueueRunning) return;
 
-  let queue = getSyncQueue();
-const queueSnapshot = queue.slice(); // copie pour backup
+  const queueSnapshot = getSyncQueue();
 
-  if (!queue.length) {
+  if (!queueSnapshot.length) {
     updateOfflineBadge();
     return;
   }
 
-  const stillPending = [];
+  _syncQueueRunning = true;
+  const keyOf = (o) => o.collection + "|" + o.docId + "|" + o.ts;
+  const done = new Set();
 
-  for (const op of queue) {
-    try {
-      const colRef = db.collection(op.collection);
-      if (op.action === "set") {
-        await colRef.doc(op.docId).set(op.data, { merge: true });
-      } else if (op.action === "delete") {
-        await colRef.doc(op.docId).delete();
+  try {
+    for (const op of queueSnapshot) {
+      try {
+        const ref = db.collection(op.collection).doc(op.docId);
+        if (op.action === "set") {
+          let data = op.data;
+          if (op.collection === "documents") {
+            const snap = await ref.get();
+            if (snap.exists) data = _withoutStalePayment(data, snap.data());
+          }
+          await ref.set(data, { merge: true });
+        } else if (op.action === "delete") {
+          await ref.delete();
+        }
+        done.add(keyOf(op));
+      } catch (e) {
+        console.error("Erreur sync op Firestore :", op, e); // reste en attente
       }
-      // ok, on ne le remet pas
-    } catch (e) {
-      console.error("Erreur sync op Firestore :", op, e);
-      stillPending.push(op); // restera en attente
     }
+  } finally {
+    // On relit la file : des opérations ont pu être ajoutées pendant l'envoi
+    saveSyncQueue(getSyncQueue().filter((o) => !done.has(keyOf(o))));
+    _syncQueueRunning = false;
   }
-
-  saveSyncQueue(stillPending);
 
 // ✅ Backup cloud de la queue (audit) quand on est online
 try {
@@ -1266,7 +1369,7 @@ try {
       deviceId,
       createdAt: new Date().toISOString(),
       totalOps: queueSnapshot.length,
-      failedOps: stillPending.length,
+      failedOps: queueSnapshot.length - done.size,
       ops: queueSnapshot,
     }, { merge: true });
   }
@@ -1486,12 +1589,8 @@ db.collection("config").doc("companySettings").onSnapshot((doc) => {
   }
 
   // 🔄 📦 Matériel à commander synchronisé entre appareils
-  if (Array.isArray(data.materielACommander)) {
-    try {
-      localStorage.setItem("materielACommander", JSON.stringify(data.materielACommander));
-      if (typeof renderMaterielList === "function") renderMaterielList();
-    } catch (e) {}
-  }
+  try { syncMaterielFromCloud(data, doc.metadata.fromCache); }
+  catch (e) { console.error("Matériel : lecture cloud impossible", e); }
 
   applyCompanySettingsToUI(data);
   fillCompanySettingsForm();
@@ -1589,7 +1688,7 @@ db.collection("attestations").onSnapshot((snap) => {
   snap.forEach((d) => arr.push(d.data()));
 
   // Firestore = vérité -> on écrase le local
-  localStorage.setItem("attestations", JSON.stringify(arr));
+  localStorage.setItem("attestations", JSON.stringify(_withPendingOps("attestations", arr)));
 
   try { if (typeof loadAttestationsList === "function") loadAttestationsList(); } catch(e) {}
   updateOfflineBadge();
@@ -1601,7 +1700,7 @@ db.collection("rapports").onSnapshot((snap) => {
   snap.forEach((d) => arr.push(d.data()));
 
   // Firestore = vérité -> on écrase le local
-  localStorage.setItem("rapports", JSON.stringify(arr));
+  localStorage.setItem("rapports", JSON.stringify(_withPendingOps("rapports", arr)));
 
   try { if (typeof loadRapportsList === "function") loadRapportsList(); } catch(e) {}
   updateOfflineBadge();
@@ -1650,7 +1749,7 @@ db.collection("rapports").onSnapshot((snap) => {
         });
 
         const _toHeal = []; // docs dont le cloud est périmé → à re-pousser
-        const _mergedDocs = cloudDocs.map((cloud) => {
+        const _mergedDocs = _withPendingOps("documents", cloudDocs).map((cloud) => {
           const local = _localById[cloud.id];
           if (!local) return cloud;
           const cloudPT = Number(cloud.paidUpdatedAt || 0);
@@ -1715,6 +1814,7 @@ db.collection("rapports").onSnapshot((snap) => {
 if (navigator.onLine && typeof processSyncQueue === "function") {
   await processSyncQueue();
 }
+  _runChecksWhenCloudReady();
 
 }
 
@@ -1943,7 +2043,7 @@ function _addRelanceToInvoice(invoiceNumber, canal) {
   f.meta.relances = Array.isArray(f.meta.relances) ? f.meta.relances : [];
 
   f.meta.relances.push({
-    date: new Date().toISOString().slice(0, 10),
+    date: formatDateYMD(new Date()),
     canal,
   });
 
@@ -1952,6 +2052,18 @@ function _addRelanceToInvoice(invoiceNumber, canal) {
   } else if (typeof saveAllDocuments === "function") {
     saveAllDocuments(docs);
   }
+  saveSingleDocumentToFirestore(f);
+}
+
+// Recalcule les totaux d'un document à partir de ses lignes (mêmes règles que le formulaire)
+function _recomputeDocTotals(d) {
+  const lines = Array.isArray(d.prestations) ? d.prestations : [];
+  d.subtotal = lines.reduce((s, p) => s + (Number(p && p.total) || 0), 0);
+  d.discountRate = Number(d.discountRate) || 0;
+  d.discountAmount = d.subtotal * (d.discountRate / 100);
+  d.subtotalAfterDiscount = d.subtotal - d.discountAmount;
+  d.tvaAmount = d.subtotalAfterDiscount * ((Number(d.tvaRate) || 0) / 100);
+  d.totalTTC = d.subtotalAfterDiscount + d.tvaAmount;
 }
 
 /** ✅ Ajoute l'indemnité forfaitaire 40€ (L441-10) UNE SEULE FOIS */
@@ -1996,8 +2108,7 @@ function _addIndemnite40(invoiceNumber) {
     dates: [],
   });
 
-  delete f.subtotal;
-  delete f.totalTTC;
+  _recomputeDocTotals(f);
 
   // ===============================
   // 3️⃣ SAUVEGARDE
@@ -2007,6 +2118,7 @@ function _addIndemnite40(invoiceNumber) {
   } else if (typeof saveAllDocuments === "function") {
     saveAllDocuments(docs);
   }
+  saveSingleDocumentToFirestore(f);
 }
 
 /** ✅ Message auto selon retard + texte légal */
@@ -3397,7 +3509,7 @@ function createRapportFromDevis(devis) {
     clientAddress: devis.client?.address || "",
     equipBrand: devis.client?.equipment?.climBrand || "",
     equipModel: devis.client?.equipment?.climModel || "",
-    date: new Date().toISOString().slice(0, 10),
+    date: formatDateYMD(new Date()),
     nextService: "",
     notes: "",
     sections: sectionsData,
@@ -3774,16 +3886,27 @@ function addCurrentClientFromContract() {
 
 // Supprime le client courant (depuis l'onglet contrat)
 
-function deleteCurrentClientFromContract() {
-  const name = (document.getElementById("ctClientName")?.value || "").trim();
-  if (!name) return;
+// Même chose depuis le formulaire devis/facture (le bouton appelait une fonction absente)
+function deleteCurrentClient() {
+  deleteCurrentClientFromContract("clientName");
+}
+
+function deleteCurrentClientFromContract(inputId = "ctClientName") {
+  const name = (document.getElementById(inputId)?.value || "").trim();
+  if (!name) {
+    showToast("Choisis d'abord un client", "warning");
+    return;
+  }
 
   const clients = getClients();
 
   const existingIdx = clients.findIndex(
     (c) => (c.name || "").toLowerCase() === name.toLowerCase(),
   );
-  if (existingIdx < 0) return;
+  if (existingIdx < 0) {
+    showToast(`« ${name} » n'est pas dans la base clients`, "info");
+    return;
+  }
 
   const clientToDelete = clients[existingIdx];
 
@@ -4495,173 +4618,540 @@ function _saveAcreSettings() {
 }
 
 // ======================= 📦 MATÉRIEL À COMMANDER (suivi par devis) =======================
-var _MATERIEL_STATUSES = ["a_commander", "commande", "en_livraison", "livre"];
-var _MATERIEL_STATUS_META = {
-  a_commander:  { label: "🔴 À commander", cls: "mst-acom" },
-  commande:     { label: "🟠 Commandé",     cls: "mst-com" },
-  en_livraison: { label: "🔵 En livraison", cls: "mst-liv" },
-  livre:        { label: "🟢 Livré",        cls: "mst-done" },
+// Une ligne = { id, text, status, devisId, devisLabel, supplier, eta, orderedAt,
+//               deliveredAt, createdAt, updatedAt }  (ou { id, deleted:true, updatedAt })
+// Synchro : une entrée par ligne dans config/companySettings.materielItems. Deux appareils
+// peuvent donc modifier des lignes différentes sans s'écraser ; la plus récente gagne.
+const MATERIEL_STATUS = {
+  a_commander:  { label: "🔴 À commander",  short: "À commander",  cls: "mst-acom" },
+  commande:     { label: "🟠 Commandé",     short: "Commandé",     cls: "mst-com" },
+  en_livraison: { label: "🔵 En livraison", short: "En livraison", cls: "mst-liv" },
+  livre:        { label: "🟢 Livré",        short: "Livré",        cls: "mst-done" },
 };
+let _materielFilter = "tout";
+let _materielLastHtml = null;
+
+function _normalizeMateriel(it, i) {
+  if (!it || typeof it !== "object") return null;
+  const id = it.id || "mat-old-" + (i || 0);
+  const updatedAt = Number(it.updatedAt || it.createdAt) || 0;
+  if (it.deleted) return { id, deleted: true, updatedAt };
+  return {
+    id,
+    text: String(it.text || ""),
+    status: MATERIEL_STATUS[it.status] ? it.status : (it.done ? "livre" : "a_commander"),
+    devisId: it.devisId || "",
+    devisLabel: it.devisLabel || "",
+    supplier: it.supplier || "",
+    eta: it.eta || "",
+    orderedAt: it.orderedAt || "",
+    deliveredAt: it.deliveredAt || "",
+    createdAt: Number(it.createdAt) || 0,
+    updatedAt,
+  };
+}
+
+// Toutes les lignes, y compris les marqueurs de suppression (nécessaires à la synchro)
+function _getMaterielRaw() {
+  try {
+    const list = JSON.parse(localStorage.getItem("materielACommander") || "[]");
+    return (Array.isArray(list) ? list : []).map(_normalizeMateriel).filter(Boolean);
+  } catch (e) {
+    return [];
+  }
+}
+
+function _storeMaterielRaw(list) {
+  try {
+    localStorage.setItem("materielACommander", JSON.stringify(list));
+  } catch (e) {
+    console.error("Matériel : sauvegarde locale impossible", e);
+    showToast("Matériel non enregistré : mémoire du navigateur pleine", "error", 5000);
+  }
+}
 
 function getMateriel() {
-  let list = [];
-  try { list = JSON.parse(localStorage.getItem("materielACommander") || "[]") || []; }
-  catch (e) { list = []; }
-  // Migration des anciennes lignes {text, done} vers le nouveau format
-  list = list.map((it) => {
-    if (!it || typeof it !== "object") return it;
-    if (!it.status) {
-      return {
-        id: it.id || ("mat-" + Date.now() + "-" + Math.floor(Math.random() * 1000)),
-        text: it.text || "",
-        status: it.done ? "livre" : "a_commander",
-        devisId: it.devisId || null,
-        devisLabel: it.devisLabel || "",
-        createdAt: it.createdAt || Date.now(),
-      };
-    }
-    return it;
+  return _getMaterielRaw().filter((it) => !it.deleted);
+}
+
+function _pushMateriel(items, dropLegacy) {
+  if (!db || (!items.length && !dropLegacy)) return;
+  const payload = { materielItems: {} };
+  items.forEach((it) => { payload.materielItems[it.id] = it; });
+  if (dropLegacy) payload.materielACommander = firebase.firestore.FieldValue.delete();
+  db.collection("config").doc("companySettings").set(payload, { merge: true }).catch((e) => {
+    console.error("Matériel : synchro impossible", e);
+    showToast("Matériel gardé sur cet appareil, mais non synchronisé", "warning", 4000);
   });
-  return list;
 }
 
-function saveMateriel(list) {
-  try { localStorage.setItem("materielACommander", JSON.stringify(list)); } catch (e) {}
-  // 🔄 Synchro multi-appareils via le doc config (comme la signature)
-  try {
-    if (db) {
-      db.collection("config").doc("companySettings")
-        .set({ materielACommander: list }, { merge: true }).catch(() => {});
-    }
-  } catch (e) {}
+// Ajoute ou modifie des lignes (seules les lignes touchées partent au cloud)
+function _upsertMateriel(items) {
+  const byId = new Map(_getMaterielRaw().map((it) => [it.id, it]));
+  const changed = items.map((it) => {
+    const prev = byId.get(it.id);
+    const next = _normalizeMateriel({
+      ...it,
+      updatedAt: Math.max(Date.now(), ((prev && prev.updatedAt) || 0) + 1),
+    });
+    byId.set(next.id, next);
+    return next;
+  });
+  _storeMaterielRaw([...byId.values()]);
+  _pushMateriel(changed);
+  _refreshMaterielUI();
+}
+
+// Appelé à chaque mise à jour du doc config/companySettings
+function syncMaterielFromCloud(data, fromCache) {
+  const cloud = (data && data.materielItems) || {};
+  const legacy = data && Array.isArray(data.materielACommander) ? data.materielACommander : null;
+  const byId = new Map(_getMaterielRaw().map((it) => [it.id, it]));
+
+  Object.values(cloud).map(_normalizeMateriel).filter(Boolean).forEach((c) => {
+    const local = byId.get(c.id);
+    if (!local || c.updatedAt >= local.updatedAt) byId.set(c.id, c);
+  });
+  // Ancien format (liste unique) : on récupère les lignes encore inconnues
+  (legacy || []).map(_normalizeMateriel).filter(Boolean).forEach((l) => {
+    if (!byId.has(l.id)) byId.set(l.id, l);
+  });
+
+  const all = [...byId.values()];
+  _storeMaterielRaw(all);
+
+  // On ne renvoie nos lignes que face à l'état réel du serveur, jamais face au cache
+  if (!fromCache) {
+    const newer = all.filter((it) => {
+      const c = cloud[it.id];
+      return !c || it.updatedAt > (Number(c.updatedAt) || 0);
+    });
+    _pushMateriel(newer, !!legacy);
+  } else if (db) {
+    db.collection("config").doc("companySettings").get({ source: "server" })
+      .then((d) => { if (d.exists) syncMaterielFromCloud(d.data(), false); })
+      .catch(() => {}); // hors ligne : la prochaine synchro s'en charge
+  }
+  _refreshMaterielUI();
+}
+
+function _refreshMaterielUI() {
   renderMaterielList();
+  try { renderPlanningSidebar(); } catch (e) { console.error("Matériel / sidebar :", e); }
 }
 
-// Index des devis : { id, label ("Client — N°"), status }
+// ---------- Devis ----------
 function _materielDevisIndex() {
-  const idx = [];
-  let docs = [];
-  try { docs = (typeof getAllDocuments === "function") ? getAllDocuments() : []; } catch (e) {}
-  docs.forEach((d) => {
+  const idx = new Map();
+  getAllDocuments().forEach((d) => {
     if (!d || d.type !== "devis") return;
-    const client = (d.client && d.client.name) || d.clientName || "Client";
-    const num = d.number || "";
-    const label = num ? (client + " — " + num) : client;
-    idx.push({ id: d.id, label: label, status: (d.status || "en_attente") });
+    const client = getClientText(d.client || d.clientName).trim() || "Client";
+    idx.set(d.id, {
+      id: d.id,
+      client,
+      number: d.number || "",
+      label: d.number ? `${client} — ${d.number}` : client,
+      status: d.status || "en_attente",
+      orderState: (d.meta && d.meta.orderState) || "",
+      date: d.date || "",
+    });
   });
   return idx;
 }
 
-// Remplit la liste déroulante avec les devis encore actifs
-function populateMaterielDevisList() {
-  const dl = document.getElementById("materielDevisList");
-  if (!dl) return;
-  const actifs = _materielDevisIndex().filter(
-    (x) => ["cloture", "refuse", "expire"].indexOf((x.status || "").toLowerCase()) === -1
-  );
-  dl.innerHTML = actifs.map((x) => `<option value="${escapeHtml(x.label)}"></option>`).join("");
+// Lignes visibles : celles d'un devis clôturé disparaissent (et reviennent s'il est rouvert)
+function _visibleMateriel(idx) {
+  return getMateriel().filter((it) => {
+    const dv = it.devisId && idx.get(it.devisId);
+    return !(dv && dv.status === "cloture");
+  });
+}
+
+function getMaterielForDevis(devisId) {
+  return getMateriel().filter((it) => it.devisId === devisId);
+}
+
+function _materielDevisOptions(idx, selectedId) {
+  const opt = (d) =>
+    `<option value="${escapeHtml(d.id)}"${d.id === selectedId ? " selected" : ""}>${escapeHtml(d.label)}</option>`;
+  const all = [...idx.values()].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const accepted = all.filter((d) => d.status === "accepte" || d.status === "realise");
+  const pending = all.filter((d) => d.status === "en_attente");
+  const other = all.filter((d) => d.id === selectedId && !accepted.includes(d) && !pending.includes(d));
+  const group = (label, list) =>
+    list.length ? `<optgroup label="${label}">${list.map(opt).join("")}</optgroup>` : "";
+  return `<option value="">Sans devis</option>` +
+    group("Devis acceptés", accepted) +
+    group("Devis en attente", pending) +
+    group("Autre", other) +
+    `<option value="__libre__">✏️ Autre (taper un nom)…</option>`;
+}
+
+function onMaterielDevisChange(selectId, freeId) {
+  const free = document.getElementById(freeId);
+  const isFree = document.getElementById(selectId).value === "__libre__";
+  free.classList.toggle("hidden", !isFree);
+  if (isFree) free.focus();
+}
+
+function _readMaterielDevis(selectId, freeId) {
+  const v = document.getElementById(selectId).value;
+  if (v === "__libre__") {
+    return { devisId: "", devisLabel: document.getElementById(freeId).value.trim() };
+  }
+  const d = v ? _materielDevisIndex().get(v) : null;
+  return { devisId: v, devisLabel: d ? d.label : "" };
+}
+
+// ---------- Actions ----------
+function _newMateriel(text, devis) {
+  return {
+    id: "mat-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
+    text,
+    status: "a_commander",
+    createdAt: Date.now(),
+    ...devis,
+  };
 }
 
 function addMateriel() {
   const inp = document.getElementById("materielInput");
-  const dinp = document.getElementById("materielDevis");
-  if (!inp) return;
-  const text = (inp.value || "").trim();
+  const text = inp.value.trim();
   if (!text) { inp.focus(); return; }
-  const devisTxt = dinp ? (dinp.value || "").trim() : "";
-
-  // Si le texte saisi correspond à un devis connu, on le relie (id) pour la suppression auto
-  let devisId = null, devisLabel = devisTxt;
-  if (devisTxt) {
-    const match = _materielDevisIndex().find(
-      (x) => x.label.toLowerCase() === devisTxt.toLowerCase()
-    );
-    if (match) { devisId = match.id; devisLabel = match.label; }
-  }
-
-  const list = getMateriel();
-  list.push({
-    id: "mat-" + Date.now() + "-" + Math.floor(Math.random() * 1000),
-    text: text,
-    status: "a_commander",
-    devisId: devisId,
-    devisLabel: devisLabel,
-    createdAt: Date.now(),
-  });
-  inp.value = "";
-  if (dinp) dinp.value = "";
-  saveMateriel(list);
+  _materielFilter = "tout"; // sinon la nouvelle ligne pourrait être masquée
+  _upsertMateriel([_newMateriel(text, _readMaterielDevis("materielDevis", "materielDevisLibre"))]);
+  inp.value = ""; // le devis reste choisi, pour enchaîner plusieurs articles
   inp.focus();
 }
 
-// Fait avancer le statut (cycle À commander → Commandé → En livraison → Livré → …)
-function cycleMateriel(id) {
-  const list = getMateriel();
-  const it = list.find((x) => x.id === id);
-  if (!it) return;
-  let i = _MATERIEL_STATUSES.indexOf(it.status);
-  if (i < 0) i = 0;
-  it.status = _MATERIEL_STATUSES[(i + 1) % _MATERIEL_STATUSES.length];
-  saveMateriel(list);
+function _withMaterielStatus(it, status) {
+  const today = formatDateYMD(new Date());
+  const next = { ...it, status };
+  if (status === "a_commander") next.orderedAt = "";
+  else if (!next.orderedAt) next.orderedAt = today;
+  next.deliveredAt = status === "livre" ? (it.deliveredAt || today) : "";
+  return next;
+}
+
+function setMaterielStatus(id, status) {
+  const it = getMateriel().find((x) => x.id === id);
+  if (!it || !MATERIEL_STATUS[status]) return;
+  _upsertMateriel([_withMaterielStatus(it, status)]);
+
+  if (status === "livre" && it.devisId) {
+    const lines = getMaterielForDevis(it.devisId);
+    if (lines.every((x) => x.status === "livre")) {
+      const d = _materielDevisIndex().get(it.devisId);
+      showToast(`Tout est livré pour ${d ? d.client : "ce devis"} : tu peux intervenir`, "success", 4500);
+    }
+  }
+}
+
+// Bouton « Tout commandé » d'un groupe, et « Commande passée » du planning
+function markMaterielOrdered(devisId) {
+  const lines = getMaterielForDevis(devisId).filter((x) => x.status === "a_commander");
+  if (lines.length) _upsertMateriel(lines.map((x) => _withMaterielStatus(x, "commande")));
 }
 
 function removeMateriel(id) {
-  saveMateriel(getMateriel().filter((x) => x.id !== id));
+  const it = getMateriel().find((x) => x.id === id);
+  if (!it) return;
+  showConfirmDialog({
+    title: "Supprimer cette ligne ?",
+    message: it.text,
+    confirmLabel: "Supprimer",
+    variant: "warning",
+    icon: "🗑️",
+    onConfirm: () => {
+      closeMaterielDialog();
+      _upsertMateriel([{ id, deleted: true }]);
+    },
+  });
+}
+
+function setMaterielFilter(f) {
+  _materielFilter = f;
+  renderMaterielList();
+}
+
+function scrollToMateriel() {
+  const card = document.querySelector(".materiel-card");
+  if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+// Liste d'achat, regroupée par fournisseur. Sans nom de client : elle peut partir au fournisseur.
+function buildMaterielOrderText() {
+  const idx = _materielDevisIndex();
+  const bySupplier = new Map();
+  _visibleMateriel(idx).filter((it) => it.status === "a_commander").forEach((it) => {
+    const s = it.supplier || "Fournisseur à définir";
+    const d = it.devisId && idx.get(it.devisId);
+    if (!bySupplier.has(s)) bySupplier.set(s, []);
+    bySupplier.get(s).push(`- ${it.text}${d && d.number ? ` (réf. ${d.number})` : ""}`);
+  });
+  return [...bySupplier].map(([s, lines]) => `${s}\n${lines.join("\n")}`).join("\n\n");
+}
+
+async function shareMaterielOrder() {
+  const text = buildMaterielOrderText();
+  if (!text) return;
+  if (navigator.share && window.matchMedia("(pointer: coarse)").matches) {
+    try { await navigator.share({ text }); return; }
+    catch (e) { if (e && e.name === "AbortError") return; }
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast("Liste à commander copiée", "success");
+  } catch (e) {
+    showConfirmDialog({ title: "Liste à commander", message: text, cancelLabel: "", icon: "📋" });
+  }
+}
+
+// ---------- Fenêtres ----------
+function closeMaterielDialog() {
+  const o = document.getElementById("materielOverlay");
+  if (o) o.remove();
+}
+
+function _openMaterielDialog(html) {
+  closeMaterielDialog();
+  const overlay = document.createElement("div");
+  overlay.id = "materielOverlay";
+  overlay.className = "popup-overlay";
+  overlay.innerHTML = `<div class="popup mat-dialog" role="dialog" aria-modal="true">${html}</div>`;
+  overlay.addEventListener("click", (e) => { if (e.target === overlay) closeMaterielDialog(); });
+  document.body.appendChild(overlay);
+}
+
+function openMaterielEdit(id) {
+  const it = getMateriel().find((x) => x.id === id);
+  if (!it) return;
+  const idx = _materielDevisIndex();
+  const free = !idx.has(it.devisId) && it.devisLabel; // nom tapé, ou devis supprimé depuis
+  const suppliers = [...new Set(getMateriel().map((x) => x.supplier).filter(Boolean))].sort();
+  _openMaterielDialog(`
+    <h3>Modifier le matériel</h3>
+    <label for="matEditText">Matériel</label>
+    <input type="text" id="matEditText" value="${escapeHtml(it.text)}">
+    <label for="matEditSupplier">Fournisseur</label>
+    <input type="text" id="matEditSupplier" list="matSuppliers" value="${escapeHtml(it.supplier)}">
+    <datalist id="matSuppliers">${suppliers.map((s) => `<option value="${escapeHtml(s)}"></option>`).join("")}</datalist>
+    <label for="matEditEta">Livraison prévue le</label>
+    <input type="date" id="matEditEta" value="${escapeHtml(it.eta)}">
+    <label for="matEditDevis">Devis</label>
+    <select id="matEditDevis" onchange="onMaterielDevisChange('matEditDevis','matEditLibre')">
+      ${_materielDevisOptions(idx, it.devisId)}
+    </select>
+    <input type="text" id="matEditLibre" class="${free ? "" : "hidden"}" placeholder="Nom du client ou du chantier" value="${escapeHtml(free)}">
+    <div class="mat-dialog-actions">
+      <button type="button" class="btn btn-primary" onclick="saveMaterielEdit('${it.id}')">Enregistrer</button>
+      <button type="button" class="btn btn-secondary" onclick="closeMaterielDialog()">Annuler</button>
+      <button type="button" class="mat-link-danger" onclick="removeMateriel('${it.id}')">Supprimer</button>
+    </div>`);
+  if (free) document.getElementById("matEditDevis").value = "__libre__";
+}
+
+function saveMaterielEdit(id) {
+  const it = getMateriel().find((x) => x.id === id);
+  const text = document.getElementById("matEditText").value.trim();
+  if (!it) { closeMaterielDialog(); return; }
+  if (!text) { document.getElementById("matEditText").focus(); return; }
+  const next = {
+    ...it,
+    text,
+    supplier: document.getElementById("matEditSupplier").value.trim(),
+    eta: document.getElementById("matEditEta").value,
+    ..._readMaterielDevis("matEditDevis", "matEditLibre"),
+  };
+  closeMaterielDialog();
+  _upsertMateriel([next]);
+}
+
+// Noter le matériel d'un devis : reprise des lignes du devis + saisie libre
+function openMaterielForDevis(devisId) {
+  const doc = getDocument(devisId);
+  const d = _materielDevisIndex().get(devisId);
+  if (!doc || !d) return;
+  const already = new Set(getMaterielForDevis(devisId).map((x) => x.text.toLowerCase()));
+
+  const lines = (Array.isArray(doc.prestations) ? doc.prestations : [])
+    .filter((p) => p && !p.isDetail)
+    .map((p) => {
+      const name = String(p.desc || p.title || "").split("\n")[0].trim();
+      const qty = Number(p.qty) || 1;
+      return {
+        text: name && qty > 1 ? `${qty} × ${name}` : name,
+        isProduct: p.kind === "produits" || p.kind === "fournitures" || /^fournitures?\b/i.test(name),
+      };
+    })
+    .filter((p) => p.text && !already.has(p.text.toLowerCase()));
+
+  _openMaterielDialog(`
+    <h3>Matériel à commander</h3>
+    <p class="mat-dialog-sub">${escapeHtml(d.label)}</p>
+    ${lines.length ? `<div class="mat-pick-title">Repris du devis</div>` + lines.map((p) => `
+      <label class="mat-pick"><input type="checkbox" value="${escapeHtml(p.text)}"${p.isProduct ? " checked" : ""}><span>${escapeHtml(p.text)}</span></label>`).join("") : ""}
+    <label for="matBulk">Autre matériel (un article par ligne)</label>
+    <textarea id="matBulk" rows="3" placeholder="1 caisson VMC&#10;2 colliers inox"></textarea>
+    <div class="mat-dialog-actions">
+      <button type="button" class="btn btn-primary" onclick="saveMaterielForDevis('${escapeHtml(devisId)}')">Ajouter à la liste</button>
+      <button type="button" class="btn btn-secondary" onclick="closeMaterielDialog()">Annuler</button>
+    </div>`);
+}
+
+function saveMaterielForDevis(devisId) {
+  const d = _materielDevisIndex().get(devisId);
+  const texts = [
+    ...[...document.querySelectorAll("#materielOverlay .mat-pick input:checked")].map((c) => c.value),
+    ...document.getElementById("matBulk").value.split("\n").map((s) => s.trim()).filter(Boolean),
+  ];
+  if (!texts.length) { document.getElementById("matBulk").focus(); return; }
+  closeMaterielDialog();
+  _materielFilter = "tout";
+  _upsertMateriel(texts.map((t) => _newMateriel(t, { devisId, devisLabel: d ? d.label : "" })));
+  showToast(texts.length > 1 ? `${texts.length} articles ajoutés` : "Article ajouté", "success");
+}
+
+// ---------- Affichage ----------
+function _isMaterielLate(it) {
+  return !!it.eta && it.status !== "livre" && it.eta < formatDateYMD(new Date());
+}
+
+function _materielInfo(it) {
+  const fr = (iso) => iso.split("-").reverse().slice(0, 2).join("/");
+  const parts = [];
+  if (it.supplier) parts.push(escapeHtml(it.supplier));
+  if (it.status === "livre") {
+    if (it.deliveredAt) parts.push("livré le " + fr(it.deliveredAt));
+  } else {
+    if (it.orderedAt) parts.push("commandé le " + fr(it.orderedAt));
+    if (it.eta) {
+      parts.push(_isMaterielLate(it)
+        ? `<strong class="mat-late">en retard, prévu le ${fr(it.eta)}</strong>`
+        : "prévu le " + fr(it.eta));
+    }
+  }
+  return parts.join(" · ");
+}
+
+function _materielRowHtml(it) {
+  const info = _materielInfo(it);
+  const options = Object.keys(MATERIEL_STATUS).map((k) =>
+    `<option value="${k}"${k === it.status ? " selected" : ""}>${MATERIEL_STATUS[k].label}</option>`).join("");
+  return `<div class="mat-item${it.status === "livre" ? " is-done" : ""}">
+    <select class="mat-status ${MATERIEL_STATUS[it.status].cls}" aria-label="Statut de ${escapeHtml(it.text)}" onchange="setMaterielStatus('${it.id}', this.value)">${options}</select>
+    <button type="button" class="mat-text" title="Modifier" onclick="openMaterielEdit('${it.id}')">
+      <span>${escapeHtml(it.text)}</span>${info ? `<small>${info}</small>` : ""}
+    </button>
+    <button type="button" class="mat-del" aria-label="Supprimer ${escapeHtml(it.text)}" onclick="removeMateriel('${it.id}')">✖</button>
+  </div>`;
+}
+
+// Résumé affiché dans la colonne « À planifier » du planning
+function materielSidebarHtml(devisId) {
+  const lines = getMaterielForDevis(devisId);
+  if (!lines.length) return "";
+  const done = lines.filter((x) => x.status === "livre").length;
+  const rows = lines.slice(0, 4).map((x) =>
+    `<div>${MATERIEL_STATUS[x.status].label.split(" ")[0]} ${escapeHtml(x.text)}</div>`).join("");
+  const more = lines.length > 4 ? `<div>+ ${lines.length - 4} autre${lines.length > 5 ? "s" : ""}</div>` : "";
+  return `<div class="todo-materiel">${rows}${more}
+    <strong>${done === lines.length ? "Tout est livré, prêt à planifier" : `${done}/${lines.length} livré${done > 1 ? "s" : ""}`}</strong></div>`;
+}
+
+function _setMaterielHidden(id, hidden) {
+  const el = document.getElementById(id);
+  if (el) el.classList.toggle("hidden", hidden);
 }
 
 function renderMaterielList() {
   const wrap = document.getElementById("materielGroups");
-  const empty = document.getElementById("materielEmpty");
-  populateMaterielDevisList();
   if (!wrap) return;
+  const idx = _materielDevisIndex();
+  const list = _visibleMateriel(idx);
 
-  let list = getMateriel();
-
-  // 🧹 Suppression auto : retire les lignes dont le devis est CLÔTURÉ
-  try {
-    const statusById = {};
-    _materielDevisIndex().forEach((x) => { statusById[x.id] = (x.status || "").toLowerCase(); });
-    const before = list.length;
-    list = list.filter((it) => !(it.devisId && statusById[it.devisId] === "cloture"));
-    if (list.length !== before) {
-      try { localStorage.setItem("materielACommander", JSON.stringify(list)); } catch (e) {}
-      try { if (db) db.collection("config").doc("companySettings").set({ materielACommander: list }, { merge: true }).catch(() => {}); } catch (e) {}
-    }
-  } catch (e) {}
-
-  if (!list.length) {
-    wrap.innerHTML = "";
-    if (empty) empty.style.display = "block";
-    return;
+  // Choix du devis dans le formulaire (on garde la sélection en cours)
+  const sel = document.getElementById("materielDevis");
+  const opts = _materielDevisOptions(idx, "");
+  if (sel && sel._opts !== opts) {
+    const cur = sel.value;
+    sel.innerHTML = opts;
+    sel._opts = opts;
+    if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
   }
-  if (empty) empty.style.display = "none";
 
-  // Regroupe par devis (devisLabel, ou "Sans devis")
-  const groups = {};
-  const order = [];
-  list.forEach((it) => {
-    const key = (it.devisLabel && it.devisLabel.trim()) ? it.devisLabel.trim() : "__none__";
-    if (!groups[key]) { groups[key] = []; order.push(key); }
-    groups[key].push(it);
-  });
+  // Devis acceptés marqués « À commander » mais sans aucun article noté
+  const withLines = new Set(list.map((it) => it.devisId).filter(Boolean));
+  const toDetail = [...idx.values()].filter(
+    (d) => d.status === "accepte" && d.orderState === "a_commander" && !withLines.has(d.id));
 
-  let html = "";
-  order.forEach((key) => {
-    const items = groups[key];
-    const title = key === "__none__" ? "📋 Sans devis" : "📄 " + escapeHtml(key);
-    html += `<div class="mat-group">`;
-    html += `<div class="mat-group-title">${title}</div>`;
-    items.forEach((it) => {
-      const meta = _MATERIEL_STATUS_META[it.status] || _MATERIEL_STATUS_META.a_commander;
-      html += `<div class="mat-item">` +
-        `<button type="button" class="mat-status ${meta.cls}" onclick="cycleMateriel('${it.id}')" title="Appuie pour changer le statut">${meta.label}</button>` +
-        `<span class="mat-text">${escapeHtml(it.text)}</span>` +
-        `<button type="button" class="mat-del" title="Supprimer" onclick="removeMateriel('${it.id}')">✖</button>` +
-        `</div>`;
+  // Compteurs
+  const count = { tout: list.length, retard: list.filter(_isMaterielLate).length };
+  Object.keys(MATERIEL_STATUS).forEach((k) => { count[k] = list.filter((it) => it.status === k).length; });
+  if (_materielFilter !== "tout" && !count[_materielFilter]) _materielFilter = "tout";
+
+  const summary = [
+    count.retard && `${count.retard} en retard`,
+    (count.a_commander + toDetail.length) && `${count.a_commander + toDetail.length} à commander`,
+    count.commande && `${count.commande} commandé${count.commande > 1 ? "s" : ""}`,
+    count.en_livraison && `${count.en_livraison} en livraison`,
+  ].filter(Boolean).join(" · ");
+  const pro = document.getElementById("proMateriel");
+  if (pro) pro.textContent = summary || "Rien à commander";
+  const jump = document.getElementById("materielJumpBtn");
+  if (jump) {
+    const n = count.a_commander + toDetail.length;
+    jump.textContent = "📦 Matériel" + (n ? ` (${n})` : "");
+  }
+
+  const chip = (key, label) => count[key] || key === "tout"
+    ? `<button type="button" class="mat-chip${_materielFilter === key ? " active" : ""}" aria-pressed="${_materielFilter === key}" onclick="setMaterielFilter('${key}')">${label} ${count[key]}</button>` : "";
+  const filters = document.getElementById("materielFilters");
+  if (filters) {
+    filters.innerHTML = chip("tout", "Tout") + chip("retard", "⏰ En retard") +
+      Object.keys(MATERIEL_STATUS).map((k) => chip(k, MATERIEL_STATUS[k].short)).join("");
+  }
+  _setMaterielHidden("materielFilters", list.length < 2);
+  _setMaterielHidden("materielShare", !count.a_commander);
+  _setMaterielHidden("materielEmpty", !!(list.length || toDetail.length));
+
+  // Groupes : par devis (id), sinon par nom saisi, sinon « Sans devis »
+  const groups = new Map();
+  list.filter((it) => _materielFilter === "tout" ||
+      (_materielFilter === "retard" ? _isMaterielLate(it) : it.status === _materielFilter))
+    .sort((a, b) => a.createdAt - b.createdAt)
+    .forEach((it) => {
+      const free = it.devisLabel.trim();
+      const key = it.devisId ? "d:" + it.devisId : free ? "t:" + free.toLowerCase() : "zz";
+      if (!groups.has(key)) groups.set(key, { devisId: it.devisId, label: free, items: [] });
+      groups.get(key).items.push(it);
     });
-    html += `</div>`;
-  });
-  wrap.innerHTML = html;
+
+  let html = _materielFilter !== "tout" ? "" : toDetail.map((d) => `
+    <div class="mat-group mat-group--todo">
+      <div class="mat-group-title"><span>${escapeHtml(d.label)}</span></div>
+      <div class="mat-item"><span class="mat-missing">Marqué « À commander », mais aucun article noté</span>
+        <button type="button" class="mat-mini" onclick="openMaterielForDevis('${escapeHtml(d.id)}')">Noter le matériel</button></div>
+    </div>`).join("");
+
+  const sorted = [...groups].sort(([a], [b]) => (a === "zz") - (b === "zz")); // « Sans devis » en dernier
+  html += sorted.map(([, g]) => {
+    const d = g.devisId && idx.get(g.devisId);
+    const title = d ? d.label : g.label || "Sans devis";
+    const refused = d && (d.status === "refuse" || d.status === "expire");
+    const canOrder = d && g.items.filter((x) => x.status === "a_commander").length > 1;
+    return `<div class="mat-group">
+      <div class="mat-group-title"><span>${escapeHtml(title)}${refused ? ` <em class="mat-late">devis refusé</em>` : ""}</span>
+        ${canOrder ? `<button type="button" class="mat-mini" onclick="markMaterielOrdered('${escapeHtml(d.id)}')">Tout commandé</button>` : ""}
+        ${d ? `<button type="button" class="mat-mini" aria-label="Ajouter du matériel pour ${escapeHtml(title)}" onclick="openMaterielForDevis('${escapeHtml(d.id)}')">＋</button>` : ""}
+      </div>${g.items.map(_materielRowHtml).join("")}</div>`;
+  }).join("");
+
+  // On ne touche au DOM que si ça change (évite de fermer un menu ouvert sur iPhone)
+  if (html !== _materielLastHtml) {
+    wrap.innerHTML = html;
+    _materielLastHtml = html;
+  }
 }
 
 /**
@@ -5172,7 +5662,7 @@ function exportCAURSSAFCSV() {
   const months    = computeCAMonthsForYear(selectedYear);
   const company   = (typeof getCompanySettings === "function") ? getCompanySettings() : {};
   const tvaStatus = (typeof getMicroTVAStatus  === "function") ? getMicroTVAStatus()  : { mode: "franchise" };
-  const THRESHOLD = (typeof MICRO_TVA_THRESHOLD_BASE !== "undefined") ? MICRO_TVA_THRESHOLD_BASE : 36800;
+  const THRESHOLD = (typeof MICRO_TVA_THRESHOLD_BASE !== "undefined") ? MICRO_TVA_THRESHOLD_BASE : 37500;
 
   // ── Formateur nombres : espace simple comme séparateur de milliers
   // (toLocaleString("fr-FR") insère un U+202F que jsPDF rend en "/")
@@ -6293,7 +6783,9 @@ function getAllAttestations() {
 }
 
 function saveAttestations(list) {
+  const _before = localStorage.getItem("attestations");
   localStorage.setItem("attestations", JSON.stringify(list || []));
+  list = _changedItems(_before, list); // on n'envoie que ce qui a changé
 
   // ✅ push Firestore (ou queue si offline)
   if (!db || !navigator.onLine) {
@@ -6355,7 +6847,7 @@ function autoCreateClimAttestationForInvoice(doc) {
   // Données de base depuis la facture
   const name = (doc.client && doc.client.name) || "";
   const addr = (doc.client && doc.client.address) || "";
-  const date = doc.date || new Date().toISOString().slice(0, 10);
+  const date = doc.date || formatDateYMD(new Date());
   const nextService = _addOneYearISO(date); // prochain entretien = +1 an
 
   // 🔢 Nombre d’unités = somme des quantités sur les lignes de clim
@@ -6530,6 +7022,7 @@ function getAllRapports() {
 }
 
 function saveRapports(list) {
+  const _before = localStorage.getItem("rapports");
   try {
     localStorage.setItem("rapports", JSON.stringify(list || []));
   } catch (e) {
@@ -6542,6 +7035,7 @@ function saveRapports(list) {
     }
     // On continue quand même l'envoi Firestore ci-dessous
   }
+  list = _changedItems(_before, list); // on n'envoie que ce qui a changé
 
   // ✅ push Firestore (ou queue si offline)
   if (!db || !navigator.onLine) {
@@ -8252,7 +8746,8 @@ function setTVA(rate, opts = {}) {
 
   // ✅ VERROU MICRO TVA
   try {
-    if (typeof getMicroTVAStatus === "function") {
+    // force = réouverture d'un document déjà émis : on respecte son taux d'origine
+    if (!opts.force && typeof getMicroTVAStatus === "function") {
       const status = getMicroTVAStatus(); // { mode: "franchise" | "obligatoire", ... }
 
       // 1) Sous seuil => interdit de passer à 20
@@ -8365,7 +8860,7 @@ function updateDocType() {
     const base = docDate ? new Date(docDate) : new Date();
     const validity = new Date(base);
     validity.setDate(validity.getDate() + 30);
-    validityInput.value = validity.toISOString().split("T")[0];
+    validityInput.value = formatDateYMD(validity);
     paymentSection.classList.add("hidden");
 
     // ✅ on AFFICHE le bouton de signature pour les devis
@@ -8516,7 +9011,7 @@ function onPayModeChange() {
   // On pré-remplit avec la date de doc ou aujourd’hui
   if (!dateInput.value) {
     const docDateInput = document.getElementById("docDate");
-    const today = new Date().toISOString().slice(0, 10);
+    const today = formatDateYMD(new Date());
     dateInput.value = (docDateInput && docDateInput.value) || today;
   }
 }
@@ -8579,7 +9074,7 @@ function addPassageDate(btn) {
   input.className = "prestation-date";
 
   const docDate = document.getElementById("docDate")?.value;
-  input.value = docDate || new Date().toISOString().slice(0, 10);
+  input.value = docDate || formatDateYMD(new Date());
 
   const removeBtn = document.createElement("button");
   removeBtn.type = "button";
@@ -9803,7 +10298,7 @@ function newDocument(type) {
 
   resetPaymentForm();
 
-  const today = new Date().toISOString().split("T")[0];
+  const today = formatDateYMD(new Date());
   document.getElementById("docDate").value = today;
   document.getElementById("docNumber").value = getNextNumber(type);
   _lockDocNumber();
@@ -9856,6 +10351,9 @@ function loadDocument(id) {
 
   const doc = getDocument(id);
   if (!doc) return;
+  const _docBeforeOpen = JSON.stringify(doc);
+  doc.client = doc.client || {};
+  doc.prestations = Array.isArray(doc.prestations) ? doc.prestations : [];
   currentDocumentId = id;
 
   document.getElementById("listView").classList.add("hidden");
@@ -9880,10 +10378,10 @@ function loadDocument(id) {
   if (_mt) _mt.value = (doc._margeTarget != null) ? doc._margeTarget : "50";
   const _nd = document.getElementById("noDevisRequired");
   if (_nd) _nd.checked = !!doc._noDevisRequired;
-  document.getElementById("clientName").value = doc.client.name;
-  document.getElementById("clientAddress").value = doc.client.address;
-  document.getElementById("clientPhone").value = doc.client.phone;
-  document.getElementById("clientEmail").value = doc.client.email;
+  document.getElementById("clientName").value = doc.client.name || "";
+  document.getElementById("clientAddress").value = doc.client.address || "";
+  document.getElementById("clientPhone").value = doc.client.phone || "";
+  document.getElementById("clientEmail").value = doc.client.email || "";
   const _siretEl = document.getElementById("clientSiret");
   if (_siretEl) _siretEl.value = doc.client.siret || "";
 
@@ -9905,7 +10403,8 @@ function loadDocument(id) {
 
   // 🚫 Ne pas afficher le nom du client dans l'objet (quel que soit le client)
   if (subjectInput && doc?.client?.name) {
-    const clientName = String(doc.client.name).trim();
+    // Échappé : un nom avec une parenthèse empêchait l'ouverture du document
+    const clientName = String(doc.client.name).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     if (clientName) {
       subjectInput.value = String(subjectInput.value || "")
         .replace(new RegExp(`\\s*[–-]\\s*${clientName}\\s*$`, "i"), "")
@@ -9962,7 +10461,7 @@ function loadDocument(id) {
     onPayModeChange();
   }
 
-  setTVA(doc.tvaRate === 20 ? 20 : 0);
+  setTVA(Number(doc.tvaRate) === 20 ? 20 : 0, { force: true }); // un document garde son taux d'origine
 
   // ✅ Nettoyage sécurité : si TVA = 0, on force TVAAmount = 0 et on supprime les traces TVA
   if (Number(doc.tvaRate || 0) === 0) {
@@ -10121,7 +10620,9 @@ doc.prestations.forEach((p) => {
   try {
     const docsAll = getAllDocuments();
     const idx2 = docsAll.findIndex((d) => d.id === doc.id);
-    if (idx2 >= 0) {
+    // Seulement si le nettoyage a changé quelque chose : ouvrir un document ne doit
+    // pas renvoyer une copie ancienne dans le cloud.
+    if (idx2 >= 0 && JSON.stringify(doc) !== _docBeforeOpen) {
       docsAll[idx2] = doc;
       saveDocuments(docsAll);
       if (typeof saveSingleDocumentToFirestore === "function") {
@@ -10157,8 +10658,11 @@ function saveDocument() {
   try {
     const status = getMicroTVAStatus();
     const selectedRate = Number(document.getElementById("tvaRate")?.value || 0);
+    // Un document déjà émis garde son taux d'origine
+    const _saved = currentDocumentId ? getDocument(currentDocumentId) : null;
+    const _sameRate = !!_saved && Number(_saved.tvaRate || 0) === selectedRate;
 
-    if (status?.mode === "franchise" && selectedRate > 0) {
+    if (!_sameRate && status?.mode === "franchise" && selectedRate > 0) {
       showConfirmDialog({
         title: "TVA impossible",
         message:
@@ -10171,7 +10675,7 @@ function saveDocument() {
       return;
     }
 
-    if (status?.mode === "obligatoire" && selectedRate === 0) {
+    if (!_sameRate && status?.mode === "obligatoire" && selectedRate === 0) {
       showConfirmDialog({
         title: "TVA obligatoire",
         message:
@@ -10360,6 +10864,9 @@ const totalTTC = subtotalAfterDiscount + tvaAmount;
   const paymentDate = paymentDateInput ? (paymentDateInput.value || "") : "";
 
  const doc = {
+    // On part de l'existant : statut du devis, planning, relances, lien facture/devis…
+    // n'ont pas de champ dans le formulaire et disparaissaient à l'enregistrement.
+    ...(existing || {}),
     id: currentDocumentId || Date.now().toString(),
     type: docType,
     number: docNumber,
@@ -10417,7 +10924,7 @@ const totalTTC = subtotalAfterDiscount + tvaAmount;
         ? (payMode !== ""
             ? (paymentDate ||
                existing?.paymentDate ||
-               new Date().toISOString().slice(0, 10))
+               formatDateYMD(new Date()))
             : "")
         : (existing?.paymentDate || ""),
 
@@ -10427,7 +10934,8 @@ const totalTTC = subtotalAfterDiscount + tvaAmount;
     contractId: existing?.contractId || null,         // lien vers un contrat
     history: existing?.history || [],                 // historique des modifications
 
-    createdAt: existing ? existing.createdAt : new Date().toISOString(),
+    createdAt: existing?.createdAt || new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
   };
 
   // 🛡️ Horodatage du statut de paiement (anti-conflit de synchro) :
@@ -10623,6 +11131,8 @@ function deleteDocument(id) {
           .doc(id)
           .delete()
           .catch((err) => console.error("Erreur Firestore delete :", err));
+      } else {
+        enqueueSync({ collection: "documents", action: "delete", docId: id });
       }
 
       // 🔴 Fix : si le document supprimé est un devis lié à un ou plusieurs contrats,
@@ -10634,12 +11144,15 @@ function deleteDocument(id) {
           const updated = allContracts.map(c => {
             if (c.meta?.sourceDevisId !== id) return c;
             const newMeta = { ...c.meta };
-            delete newMeta.sourceDevisId;
-            delete newMeta.sourceDevisNumber;
-            delete newMeta.sourceDevisStatus;
+            // vidés (et non supprimés) pour que l'effacement passe aussi dans le cloud
+            newMeta.sourceDevisId = null;
+            newMeta.sourceDevisNumber = null;
+            newMeta.sourceDevisStatus = null;
             return { ...c, meta: newMeta };
           });
           if (typeof saveContracts === "function") saveContracts(updated);
+          const _ids = new Set(affected.map((c) => c.id));
+          updated.filter((c) => _ids.has(c.id)).forEach((c) => saveSingleContractToFirestore(c));
         }
       }
 
@@ -10712,6 +11225,8 @@ function deleteCurrent() {
           .doc(idToDelete)
           .delete()
           .catch((err) => console.error("Erreur Firestore delete :", err));
+      } else {
+        enqueueSync({ collection: "documents", action: "delete", docId: idToDelete });
       }
 
       backToList();
@@ -10728,13 +11243,13 @@ function duplicateDocument(id) {
 
   copy.id = Date.now().toString();
   copy.number = getNextNumber(original.type);
-  const today = new Date().toISOString().split("T")[0];
+  const today = formatDateYMD(new Date());
   copy.date = today;
 
   if (copy.type === "devis") {
     const base = new Date(today);
     base.setDate(base.getDate() + 30);
-    copy.validityDate = base.toISOString().split("T")[0];
+    copy.validityDate = formatDateYMD(base);
     copy.status = "en_attente";
   } else {
     copy.validityDate = "";
@@ -10744,9 +11259,18 @@ function duplicateDocument(id) {
     copy.status = "";
   }
 
+  // Une copie est un document neuf : ni signature, ni relances, ni planning,
+  // ni lien avec le contrat ou le devis d'origine.
+  [
+    "meta", "history", "signature", "signatureDate", "contractId", "contractReference",
+    "sourceDevisId", "sourceDevisNumber", "sourceFactureId", "sourceFactureNumber",
+    "paidUpdatedAt", "updatedAt",
+  ].forEach((k) => delete copy[k]);
+
   copy.createdAt = new Date().toISOString();
   docs.push(copy);
   saveDocuments(docs);
+  saveSingleDocumentToFirestore(copy);
   loadDocumentsList();
   loadDocument(copy.id);
 }
@@ -10835,9 +11359,17 @@ function computeCA() {
 // TVA MICRO-ENTREPRISE – SURVEILLANCE SEUIL
 // =====================================
 
-// Seuils légaux prestations de services (art. 293 B CGI) — valables 2023-2025
-const MICRO_TVA_THRESHOLD_BASE      = 36800; // seuil de base
-const MICRO_TVA_THRESHOLD_TOLERANCE = 39100; // seuil majoré (dépassement = TVA immédiate)
+// Montant HT réellement facturé (après remise)
+function _invoiceNetHT(f) {
+  const sub = Number(f.subtotal || 0);
+  if (!sub) return Number(f.totalTTC || 0);
+  return sub - (Number(f.discountAmount) || 0);
+}
+
+// Seuils légaux prestations de services (art. 293 B CGI) — depuis 2025, inchangés en 2026.
+// À revérifier chaque janvier (service-public, fiche « Franchise en base de TVA »).
+const MICRO_TVA_THRESHOLD_BASE      = 37500; // seuil de base
+const MICRO_TVA_THRESHOLD_TOLERANCE = 41250; // seuil majoré (dépassement = TVA immédiate)
 const MICRO_TVA_THRESHOLD_TTC = MICRO_TVA_THRESHOLD_BASE;
 
 const MICRO_TVA_STATUS_KEY = "micro_tva_status";
@@ -10870,7 +11402,19 @@ function getMicroTvaStatus() {
 // RÈGLE : une fois "obligatoire", ON NE REVIENT PAS en arrière automatiquement.
 function refreshMicroTVAState(showAlert = false) {
   const { year, caTTC } = computeCurrentYearCAForMicro();
-  const status = getMicroTVAStatus(); // { mode, activatedYear, activatedCA }
+  let status = getMicroTVAStatus(); // { mode, activatedYear, activatedCA }
+
+  // Activation faite cette année mais seuil finalement pas dépassé (montant corrigé,
+  // paiement annulé, ancien seuil trop bas) → on annule, sinon l'appli restait bloquée.
+  if (
+    status.mode === "obligatoire" &&
+    status.activatedYear === year &&
+    caTTC <= MICRO_TVA_THRESHOLD_TOLERANCE &&
+    computeYearCAForMicro(year - 1) <= MICRO_TVA_THRESHOLD_BASE
+  ) {
+    saveMicroTVAStatus({ mode: "franchise", resetAt: Date.now() });
+    status = getMicroTVAStatus();
+  }
 
   const alreadyObligatoire = status && status.mode === "obligatoire";
 
@@ -10916,9 +11460,8 @@ const exceedBaseLastYear = caLastYear > MICRO_TVA_THRESHOLD_BASE;      // ex: 37
 
 // Mode final : si déjà obligatoire => reste obligatoire
 // sinon => obligatoire si (seuil majoré dépassé cette année) OU (seuil base dépassé l'an dernier)
-// ✅ MODE AUTOMATIQUE : si tu es sous le seuil -> franchise ; sinon -> obligatoire
 const nextMode =
-  exceedToleranceThisYear || exceedBaseLastYear
+  alreadyObligatoire || exceedToleranceThisYear || exceedBaseLastYear
     ? "obligatoire"
     : "franchise";
 
@@ -10968,18 +11511,22 @@ if (shouldActivateNow) {
   // 5) Forcer la TVA dans l'UI (devis/facture/contrat) selon le statut
   const forcedRate = nextMode === "obligatoire" ? 20 : 0;
 
-  if (typeof setTVA === "function") setTVA(forcedRate);
+  // Un document ou un contrat déjà enregistré et ouvert à l'écran garde son taux :
+  // seuls les nouveaux suivent le statut du moment.
+  const _savedOpen = !!(currentDocumentId || currentContractId);
+
+  if (!_savedOpen && typeof setTVA === "function") setTVA(forcedRate);
 
   const tva0 = document.getElementById("tva0");
   const tva20 = document.getElementById("tva20");
-  if (tva0 && tva20) {
+  if (!_savedOpen && tva0 && tva20) {
     tva0.checked = forcedRate === 0;
     tva20.checked = forcedRate === 20;
   }
 
   const ct0 = document.getElementById("ctTva0");
   const ct20 = document.getElementById("ctTva20");
-  if (ct0 && ct20) {
+  if (!_savedOpen && ct0 && ct20) {
     ct0.checked = forcedRate === 0;
     ct20.checked = forcedRate === 20;
   }
@@ -11043,7 +11590,7 @@ function computeCurrentYearCAForMicro() {
     if (isNaN(d.getTime()) || d.getFullYear() !== currentYear) return;
 
     // Seuil TVA comparé au CA HT (art. 293 B CGI)
-    const val = Number(f.subtotal || f.totalTTC || 0);
+    const val = _invoiceNetHT(f);
     if (!isNaN(val)) totalHT += val;
   });
 
@@ -11067,7 +11614,7 @@ function computeYearCAForMicro(year) {
     if (isNaN(d.getTime()) || d.getFullYear() !== year) return;
 
     // Seuil TVA = CA HT encaissé
-    const val = Number(f.subtotal || f.totalTTC || 0);
+    const val = _invoiceNetHT(f);
     if (!isNaN(val)) totalHT += val;
   });
 
@@ -11665,7 +12212,7 @@ function auditDocument(doc) {
     results.push({ cat, status, detail });
   };
 
-  const today = new Date().toISOString().split("T")[0];
+  const today = formatDateYMD(new Date());
   const subtotal = Number(doc.subtotal || 0);
   const tvaRate = Number(doc.tvaRate || 0);
   const tvaAmount = Number(doc.tvaAmount || 0);
@@ -12782,7 +13329,7 @@ function openAttestationForInvoice(doc) {
 
   if (attName) attName.value = (doc.client && doc.client.name) || "";
   if (attAddr) attAddr.value = (doc.client && doc.client.address) || "";
-  const _attDate = doc.date || new Date().toISOString().slice(0, 10);
+  const _attDate = doc.date || formatDateYMD(new Date());
   if (attDate) attDate.value = _attDate;
   if (attNext && typeof _addOneYearISO === "function") attNext.value = _addOneYearISO(_attDate);
   if (attUnits) attUnits.value = 1;
@@ -13314,7 +13861,7 @@ function openResiliationPopup(id) {
   const motifEl = document.getElementById("resiliationMotif");
   const dateEl = document.getElementById("resiliationDate");
 
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const todayISO = formatDateYMD(new Date());
 
   const contract = getContract(id);
   if (contract && contract.meta) {
@@ -13372,7 +13919,7 @@ function confirmResiliationPopup() {
   const motif = motifInput ? motifInput.value.trim() : "";
 
   // 🔹 Date de réception du recommandé
-  let resDateISO = new Date().toISOString().slice(0, 10); // par défaut : aujourd'hui
+  let resDateISO = formatDateYMD(new Date()); // par défaut : aujourd'hui
 
   if (dateInput) {
     const raw = (dateInput.value || "").trim();
@@ -13823,7 +14370,7 @@ function handleAfterInvoicePaid(doc) {
 function createInvoiceFromDevis(devis, dateOverride) {
   if (!devis || devis.type !== "devis") return null;
 
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const todayISO = formatDateYMD(new Date());
 
   // Numérotation facture
   let number = "";
@@ -13879,6 +14426,7 @@ function createInvoiceFromDevis(devis, dateOverride) {
       address: devis.client?.address || "",
       phone: devis.client?.phone || "",
       email: devis.client?.email || "",
+      siret: devis.client?.siret || "",
     },
 
     // Lieu
@@ -14026,7 +14574,7 @@ if (!mode) {
   doc.paid = true;
 
   // Date de paiement
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const todayISO = formatDateYMD(new Date());
 
   // ✅ Date de paiement = AUJOURD’HUI (sauf si déjà renseignée à la main)
   doc.paymentDate = doc.paymentDate || todayISO;
@@ -14210,7 +14758,7 @@ if (
         (d) => d.type === "facture" && d.sourceDevisId === doc.id,
       );
       if (linkedContracts.length === 0 && !existingFac) {
-        const todayISO = new Date().toISOString().slice(0, 10);
+        const todayISO = formatDateYMD(new Date());
         const facture = createInvoiceFromDevis(doc, todayISO);
         if (facture) {
           if (typeof loadDocumentsList === "function") loadDocumentsList();
@@ -14307,7 +14855,7 @@ try { setTimeout(() => maybeOpenDevisAcceptedPlanner(doc), 0); } catch(e) {}
           icon: "ℹ️",
         });
       } else {
-        const todayISO = new Date().toISOString().slice(0, 10);
+        const todayISO = formatDateYMD(new Date());
         showDatePickerDialog({
           title: "✅ Devis réalisé",
           message: `Date de réalisation pour le devis ${doc.number || ""} :`,
@@ -15652,7 +16200,7 @@ function buildBillingPlanLine(pr) {
 
       if (step) {
         start.setMonth(start.getMonth() + step);
-        firstISO = start.toISOString().slice(0, 10);
+        firstISO = formatDateYMD(start);
       }
     }
 
@@ -16822,6 +17370,12 @@ function normalizeContractBeforeSave(contract) {
   return contract;
 }
 
+// Ajoute des mois sans déborder : 31/01 + 1 mois = 28/02 (et non 03/03)
+function _plusMonths(date, n) {
+  const last = new Date(date.getFullYear(), date.getMonth() + n + 1, 0).getDate();
+  return new Date(date.getFullYear(), date.getMonth() + n, Math.min(date.getDate(), last));
+}
+
 function computeNextInvoiceDate(contract) {
   const pr = contract.pricing || {};
   const clientType = pr.clientType || "particulier";
@@ -16872,23 +17426,13 @@ function computeNextInvoiceDate(contract) {
     // index = numéro d’échéance à générer (1ère, 2ème, ...)
     const index = already + 1;
 
-    const d = new Date(start);
-    d.setMonth(d.getMonth() + stepMonths * index);
-
-    // Patch anti-déplacement de jour (28/29/30/31)
-    const startDay = start.getDate();
-    const daysInMonth = new Date(
-      d.getFullYear(),
-      d.getMonth() + 1,
-      0,
-    ).getDate();
-    d.setDate(Math.min(startDay, daysInMonth));
+    const d = _plusMonths(start, stepMonths * index);
 
     // On laisse la limite “fin de contrat” gérée par:
     // - totalInstallments
     // - checkScheduledInvoices (qui ne crée que ≤ today)
 
-    return d.toISOString().slice(0, 10);
+    return formatDateYMD(d);
   }
 
   // =======================================================
@@ -16906,13 +17450,12 @@ function computeNextInvoiceDate(contract) {
     // Ici on ne calcule que la 2e facture (solde 50 %)
     if (!pr.nextInvoiceDate) {
       const half = duration > 0 ? Math.round(duration / 2) : 6; // 6 mois si 12 mois
-      const second = new Date(start);
-      second.setMonth(second.getMonth() + half); // ex : 12/06/2024 → 12/12/2024
+      const second = _plusMonths(start, half); // ex : 12/06/2024 → 12/12/2024
 
       if (second > contractEnd) {
-        return contractEnd.toISOString().slice(0, 10);
+        return formatDateYMD(contractEnd);
       }
-      return second.toISOString().slice(0, 10);
+      return formatDateYMD(second);
     }
 
     // 2e facture déjà émise
@@ -16938,14 +17481,13 @@ function computeNextInvoiceDate(contract) {
     // index 1 = +1 mois, etc.
     const index = already;
 
-    const d = new Date(start);
-    d.setMonth(d.getMonth() + index);
+    const d = _plusMonths(start, index);
 
     if (d > contractEnd) {
       return "";
     }
 
-    return d.toISOString().slice(0, 10);
+    return formatDateYMD(d);
   }
 
   // =============================
@@ -16963,14 +17505,13 @@ function computeNextInvoiceDate(contract) {
     base = new Date(start);
   }
 
-  const next = new Date(base);
-  next.setMonth(next.getMonth() + stepMonths);
+  const next = _plusMonths(base, stepMonths);
 
   if (next > contractEnd) {
     return "";
   }
 
-  return next.toISOString().slice(0, 10);
+  return formatDateYMD(next);
 }
 function getContractLabel(type) {
   if (type === "piscine_chlore") return "Contrat d’entretien Piscine (chlore)";
@@ -17199,7 +17740,7 @@ function computeDayAgenda(targetISO) {
       if (startISO && origISO < startISO) continue;
       const cEnd = (typeof getContractEndDate === "function") ? getContractEndDate(contract) : null;
       if (cEnd) {
-        const eISO = cEnd.toISOString().split("T")[0];
+        const eISO = formatDateYMD(cEnd);
         if (origISO > eISO) continue;
       }
       if (isContractVisitRemoved(contract.id, origISO)) continue;
@@ -17470,6 +18011,9 @@ function refreshHomeStats() {
   if (typeof renderActivitySplit === "function") {
     try { renderActivitySplit(); } catch (e) {}
   }
+
+  // 📦 Matériel : un devis clôturé fait disparaître ses lignes tout de suite
+  try { renderMaterielList(); } catch (e) { console.error("Matériel :", e); }
 
   // 📱 Vue d'ensemble PRO (iPhone)
   if (typeof renderProOverview === "function") {
@@ -17796,7 +18340,11 @@ if (typeof computeDashboardExtended === "function") computeDashboardExtended();
 }
 
 async function saveDocumentToFirestore(docObj) {
-  if (!db || !docObj?.id) return;
+  if (!docObj?.id) return;
+  if (!db) {
+    enqueueSync({ collection: "documents", action: "set", docId: docObj.id, data: docObj });
+    return;
+  }
   await db.collection("documents").doc(docObj.id).set(docObj, { merge: true });
 }
 
@@ -18109,7 +18657,7 @@ function promptMovePlanningVisit(type, id, originalDate, currentDate) {
   showDatePickerDialog({
     title: "Déplacer l'intervention",
     message: "Choisis la nouvelle date de passage :",
-    defaultDate: currentDate || originalDate || new Date().toISOString().slice(0, 10),
+    defaultDate: currentDate || originalDate || formatDateYMD(new Date()),
     confirmLabel: "Déplacer",
     onConfirm: (newDate) => {
       if (!newDate) return;
@@ -18320,22 +18868,28 @@ function getMondayOfWeek(offset) {
 function getContractEndDate(contract) {
   const pr = contract.pricing || {};
 
-  // 1) si endDateLabel est renseigné
-  if (pr.endDateLabel) {
-    const d = new Date(pr.endDateLabel + "T00:00:00");
+  // 0) date de fin exacte (contrat à dates personnalisées)
+  if (pr.customDates && pr.endDateISO) {
+    const d = new Date(pr.endDateISO + "T00:00:00");
     if (!isNaN(d.getTime())) return d;
   }
 
-  // 2) sinon : startDate + durationMonths
+  // 1) startDate + durationMonths (le libellé des anciens contrats est un jour trop tôt)
   if (pr.startDate && pr.durationMonths) {
     const start = new Date(pr.startDate + "T00:00:00");
     if (!isNaN(start.getTime())) {
       const end = new Date(start);
-      end.setMonth(end.getMonth() + Number(pr.durationMonths || 0));
+      end.setMonth(end.getMonth() + Math.round(Number(pr.durationMonths) || 0));
       end.setDate(end.getDate() - 1);
       end.setHours(0, 0, 0, 0);
       return end;
     }
+  }
+
+  // 2) sinon : endDateLabel
+  if (pr.endDateLabel) {
+    const d = new Date(pr.endDateLabel + "T00:00:00");
+    if (!isNaN(d.getTime())) return d;
   }
 
   return null;
@@ -18640,7 +19194,7 @@ function renderPlanningWeek() {
       // ── Ne jamais afficher un passage après la date de fin du contrat ──
       const _contractEnd = getContractEndDate(contract);
       if (_contractEnd) {
-        const _endISO = _contractEnd.toISOString().split("T")[0];
+        const _endISO = formatDateYMD(_contractEnd);
         if (originalDateISO > _endISO) continue;
       }
 
@@ -19231,9 +19785,8 @@ function createFactureFromContractItem(contractId) {
 }
 
 function addMonthsSafe(dateISO, monthsToAdd) {
-  const d = new Date(dateISO + "T00:00:00");
-  d.setMonth(d.getMonth() + monthsToAdd);
-  return d.toISOString().slice(0, 10);
+  const d = _plusMonths(new Date(dateISO + "T00:00:00"), monthsToAdd);
+  return formatDateYMD(d);
 }
 
 function makeMonthlyDates(baseDateISO, visitsPerMonth, monthsCount) {
@@ -19254,7 +19807,7 @@ function makeMonthlyDates(baseDateISO, visitsPerMonth, monthsCount) {
     offsets.forEach((dayOffset) => {
       const d = new Date(monthBase + "T00:00:00");
       d.setDate(d.getDate() + dayOffset);
-      dates.push(d.toISOString().slice(0, 10));
+      dates.push(formatDateYMD(d));
     });
   }
 
@@ -19819,10 +20372,13 @@ const client = getClientText(devis.clientName || devis.client || meta.clientName
   overlay.querySelector('#acceptPlannerBtnOrder')?.addEventListener('click', ()=>{
     setDevisOrderState(devisId, "a_commander");
     overlay.remove();
+    // On note tout de suite QUOI commander
+    if (!getMaterielForDevis(devisId).length) openMaterielForDevis(devisId);
   });
 
   overlay.querySelector('#acceptPlannerBtnOrdered')?.addEventListener('click', ()=>{
     setDevisOrderState(devisId, "commande_passee");
+    markMaterielOrdered(devisId);
     overlay.remove();
   });
 
@@ -19894,7 +20450,7 @@ function setDevisOrderState(devisId, state) {
   meta.orderUpdatedAt = new Date().toISOString();
 
   if (meta.orderState === "commande_passee") {
-    meta.orderDate = meta.orderDate || new Date().toISOString().slice(0, 10);
+    meta.orderDate = meta.orderDate || formatDateYMD(new Date());
   } else {
     meta.orderDate = meta.orderDate || "";
   }
@@ -19982,7 +20538,10 @@ const mkItem = (d, actionsHtml) => {
   const number = d.number || d.id;
   const date = meta.planningDate || "";
   const order = meta.orderState || "";
+  // Dès que des articles sont notés, leur détail remplace la mention générale
+  const materielHtml = materielSidebarHtml(d.id);
   const orderTxt =
+    materielHtml ? "" :
     order === "a_commander" ? "🛒 À commander" :
     order === "commande_passee" ? "✅ Commande passée" :
     "";
@@ -19999,7 +20558,10 @@ const mkItem = (d, actionsHtml) => {
         ${date ? " • " + escapeHtml(date) : ""}
         ${orderTxt ? ' • <span style="font-weight:800;">' + escapeHtml(orderTxt) + "</span>" : ""}
       </div>
-      <div class="todo-actions">${actionsHtml}</div>
+      ${materielHtml}
+      <div class="todo-actions">${actionsHtml}
+        <button class="btn btn-secondary" type="button" onclick="openMaterielForDevis('${d.id}')">📦 Matériel</button>
+      </div>
     </div>
   `;
 };
@@ -20125,6 +20687,7 @@ function _markCalled(devisId){
   meta.nextAction = 'non_planifie';
   meta.nextActionUpdatedAt = new Date().toISOString();
   saveDocuments(docs);
+  saveSingleDocumentToFirestore(d);
 
   _toast('Appel', 'Marqué comme appelé. Maintenant: planifier 📅');
   try{ renderPlanningWeek(); }catch(e){}
@@ -20209,7 +20772,7 @@ function createContractFromDevis() {
   };
 
   // Date du jour (déclarée ici car utilisée dans les calculs qui suivent)
-  const todayISO = new Date().toISOString().split("T")[0];
+  const todayISO = formatDateYMD(new Date());
 
   // 3a) Lecture des prestations du devis pour extraire service / passages / prix
   //     (fait AVANT pool et pricing pour pouvoir les utiliser dans les deux)
@@ -20388,7 +20951,7 @@ function generateDevisFromInvoice(invoice) {
 
   const now = new Date();
   const nowISO = now.toISOString();
-  const todayISO = nowISO.slice(0, 10);
+  const todayISO = formatDateYMD(now);
 
   const number = getNextNumber("devis");
 
@@ -20563,7 +21126,7 @@ function generateDevisFromContract(contract) {
   const p = contract.pool || {};
   const pr = contract.pricing || {};
 
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const todayISO = formatDateYMD(new Date());
   const number = getNextNumber("devis");
 
   const poolType = pr.mainService || p.type || "";
@@ -21110,14 +21673,7 @@ function deleteContractFromList(id) {
       saveContracts(newList);
 
       // Si tu synchronises aussi les contrats dans Firestore :
-      if (db) {
-        db.collection("contracts")
-          .doc(id)
-          .delete()
-          .catch((err) =>
-            console.error("Erreur Firestore delete contrat :", err),
-          );
-      }
+      deleteContractFromFirestore(id);
 
       loadContractsList();
 
@@ -21257,7 +21813,7 @@ async function syncContractsWithFirestore() {
         console.log("[Contracts] Live depuis Firestore :", cloudContracts.length, "contrats");
 
         // ✅ Firestore = vérité -> on écrase le local
-        saveContracts(cloudContracts);
+        saveContracts(_withPendingOps("contracts", cloudContracts));
 
         // ✅ 1) Mets à jour les badges/alertes (même si pas dans l’onglet)
         try { if (typeof updateContractsAlert === "function") updateContractsAlert(); } catch(e) {}
@@ -21379,7 +21935,7 @@ cloudClients.forEach((cc) => {
   }
 });
 
-saveClients(cloudClients);
+saveClients(_withPendingOps("clients", cloudClients));
 
 
         if (typeof refreshClientDatalist === "function") {
@@ -21484,7 +22040,7 @@ function computeContractMonths(startDateStr, durationMonths) {
   return {
     monthsEte,
     monthsHiver,
-    endDateISO: end.toISOString().slice(0, 10),
+    endDateISO: formatDateYMD(end),
   };
 }
 
@@ -22376,6 +22932,9 @@ function buildContractFromForm(showErrors) {
   };
 
   const contract = {
+    // On part de l'existant : la signature du client n'est pas dans le formulaire
+    // et disparaissait quand on modifiait un contrat signé.
+    ...(existing || {}),
     id: currentContractId || Date.now().toString(),
     number: existing?.number || getNextContractNumber(),
     client,
@@ -22798,100 +23357,187 @@ function capitalizeStatus(s) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-function rebuildContractInvoices(contract) {
-  const pr = contract.pricing || {};
-  let docs = getAllDocuments();
-  const todayISO = new Date().toISOString().slice(0, 10);
-  const todayObj = new Date(todayISO + "T00:00:00");
-
-  // Nombre d'échéances prévues au total
-  const totalInstallments = getNumberOfInstallments(pr);
-
-  // 1️⃣ Supprimer toutes les factures liées à ce contrat
-  docs = docs.filter((doc) => doc.contractId !== contract.id);
-
-  // 2️⃣ Réinitialiser la prochaine échéance
-  pr.nextInvoiceDate = "";
-
-  // Compteur de factures d'échéance déjà créées
-  let installmentsCount = 0;
-
-  // 3️⃣ Re-créer la facture initiale (PARTICULIER uniquement)
-  const immediate = generateImmediateBilling(contract);
-  if (immediate) {
-    docs.push(immediate);
-    if (typeof saveSingleDocumentToFirestore === "function") {
-      saveSingleDocumentToFirestore(immediate);
-    }
-    installmentsCount = 1;
-    saveDocuments(docs);
-  }
-
-  // 4️⃣ Calculer la 1re prochaine échéance (particulier + syndic)
-  pr.nextInvoiceDate = computeNextInvoiceDate(contract);
-
-  // 5️⃣ Rattraper toutes les échéances manquantes jusqu'à aujourd'hui
-  while (pr.nextInvoiceDate && installmentsCount < totalInstallments) {
-    const nextISO = pr.nextInvoiceDate;
-    const nextDate = new Date(nextISO + "T00:00:00");
-
-    // stop si date invalide ou dans le futur
-    if (isNaN(nextDate.getTime()) || nextDate > todayObj) {
-      break;
-    }
-
-    const inv = createAutomaticInvoice(contract);
-
-    // si createAutomaticInvoice refuse (anti-doublon), on évite boucle infinie
-    if (!inv) {
-      const newNext = computeNextInvoiceDate(contract) || "";
-      if (!newNext || newNext === pr.nextInvoiceDate) break;
-      pr.nextInvoiceDate = newNext;
-      continue;
-    }
-
-    // On force la date de la facture à la vraie échéance
-    inv.date = nextISO;
-
-    docs.push(inv);
-
-    if (typeof saveSingleDocumentToFirestore === "function") {
-      saveSingleDocumentToFirestore(inv);
-    }
-
-    // Important : sauvegarde pour que numérotation + compteur voient la nouvelle facture
-    saveDocuments(docs);
-
-    installmentsCount++;
-
-    // Recalcul de la prochaine échéance après cette facture
-    const newNext = computeNextInvoiceDate(contract) || "";
-
-    // Sécurité anti-boucle infinie : si la date ne bouge pas, on stop
-    if (!newNext || newNext === pr.nextInvoiceDate) {
-      pr.nextInvoiceDate = "";
-      break;
-    }
-
-    pr.nextInvoiceDate = newNext;
-  }
-
-  // 6️⃣ Sauvegarde finale des documents & du contrat
-  saveDocuments(docs);
-
-  contract.pricing = pr;
-
-  const allContracts = getAllContracts().map((c) =>
-    c.id === contract.id ? contract : c
+// Contrat facturé à la main ? (bouton « Facturer ce contrat », ou facture liée dont
+// les lignes ont été réécrites) → aucune échéance automatique, sinon double facturation.
+function _isContractBilledManually(contractId) {
+  const linked = getAllDocuments().filter(
+    (d) => d && d.type === "facture" && d.contractId === contractId,
   );
-  saveContracts(allContracts);
+  if (!linked.length) return false;
+  const full = linked.some(
+    (d) => Array.isArray(d.prestations) && d.prestations.some((p) => p && p.kind === "contrat_normal"),
+  );
+  return full || countContractInstallmentInvoices(contractId) === 0;
+}
 
-  // 7️⃣ Mise à jour du bouton "Facturer ce contrat"
+// Nombre d'échéances déjà dues mais pas encore facturées
+function _missingInstallments(contract) {
+  if (_isContractBilledManually(contract.id)) return 0;
+  const today = todayISO();
+  const due = buildContractSchedule(contract).filter(
+    (r) => r.date && r.date <= today && r.statusType !== "closure",
+  ).length;
+  const max = getNumberOfInstallments(contract.pricing || {});
+  return Math.max(0, Math.min(due, max) - countContractInstallmentInvoices(contract.id));
+}
+
+// Modes dont la prochaine date se déduit du nombre d'échéances déjà facturées
+function _isCountBasedBilling(pr) {
+  return (
+    pr.clientType === "syndic" ||
+    pr.billingMode === "mensuel" ||
+    pr.billingMode === "annuel_50_50"
+  );
+}
+
+// Prochaine échéance réelle : recalculée, car la date enregistrée peut être périmée
+function _expectedNextInvoiceDate(contract) {
+  const pr = contract.pricing || {};
+  const count = countContractInstallmentInvoices(contract.id);
+  if (count >= getNumberOfInstallments(pr)) return "";
+  if (!_isCountBasedBilling(pr)) {
+    return pr.nextInvoiceDate || computeNextInvoiceDate(contract) || "";
+  }
+  // 50/50 : le 1er paiement est dû au démarrage du contrat
+  if (pr.billingMode === "annuel_50_50" && count === 0) return pr.startDate || "";
+  return (
+    computeNextInvoiceDate({ ...contract, pricing: { ...pr, nextInvoiceDate: "" } }) || ""
+  );
+}
+
+function _storeNewContractInvoice(fac) {
+  const docs = getAllDocuments();
+  docs.push(fac);
+  saveDocuments(docs);
+  saveSingleDocumentToFirestore(fac);
+}
+
+// Crée les factures d'échéance arrivées à terme et manquantes. Ne touche JAMAIS
+// aux factures existantes. Renvoie le nombre de factures créées.
+function _catchUpContractInvoices(contract) {
+  contract.pricing = contract.pricing || {};
+  const pr = contract.pricing;
+  const today = todayISO();
+  let created = 0;
+
+  if (contract.status === CONTRACT_STATUS.RESILIE || _isContractBilledManually(contract.id)) {
+    pr.nextInvoiceDate = "";
+    return 0;
+  }
+
+  // Aucune échéance facturée + contrat démarré → facture initiale (particulier)
+  if (countContractInstallmentInvoices(contract.id) === 0) {
+    const first = generateImmediateBilling(contract);
+    if (first) {
+      _storeNewContractInvoice(first);
+      created++;
+    }
+  }
+
+  for (let i = 0; i < 60; i++) {
+    const next = _expectedNextInvoiceDate(contract);
+    pr.nextInvoiceDate = next;
+    if (!next || next > today) break;
+
+    const fac = createAutomaticInvoice(contract);
+    if (!fac) break;
+    _storeNewContractInvoice(fac);
+    created++;
+
+    if (!_isCountBasedBilling(pr)) {
+      pr.nextInvoiceDate = computeNextInvoiceDate(contract) || "";
+      if (!pr.nextInvoiceDate) break;
+    }
+  }
+  return created;
+}
+
+// ⚠️ Avant, cette fonction supprimait puis recréait toutes les factures du contrat
+//    (même payées → elles repassaient « impayées »). Elle complète maintenant
+//    l'échéancier sans jamais modifier une facture déjà émise.
+function rebuildContractInvoices(contract) {
+  _catchUpContractInvoices(contract);
+
+  saveContracts(
+    getAllContracts().map((c) => (c.id === contract.id ? contract : c)),
+  );
+  if (typeof saveSingleContractToFirestore === "function") {
+    saveSingleContractToFirestore(contract);
+  }
+
   if (typeof updateContractTransformButtonVisibility === "function") {
     updateContractTransformButtonVisibility();
   }
-
   return true;
+}
+
+// Contrat modifié alors que des factures impayées existent : on demande avant de
+// changer leur montant (les factures payées ne bougent jamais).
+function _offerContractRepricing(before, after) {
+  if (!before) return;
+  const a = before.pricing || {};
+  const b = after.pricing || {};
+  const priceChanged =
+    Math.abs(Number(a.totalHT || 0) - Number(b.totalHT || 0)) > 0.004 ||
+    Number(a.tvaRate || 0) !== Number(b.tvaRate || 0);
+  const planChanged = ["billingMode", "durationMonths", "startDate", "clientType"].some(
+    (k) => String(a[k] ?? "") !== String(b[k] ?? ""),
+  );
+  if (!priceChanged && !planChanged) return;
+
+  const isTarget = (d) =>
+    d && d.type === "facture" && d.contractId === after.id && !d.paid &&
+    Array.isArray(d.prestations) && d.prestations.length === 1 &&
+    ["contrat_echeance", "contrat_echeance_initiale"].includes(d.prestations[0].kind);
+
+  const targets = getAllDocuments().filter(isTarget);
+  if (!targets.length) return;
+  const numbers = targets.map((d) => d.number).join(", ");
+
+  if (planChanged) {
+    showConfirmDialog({
+      title: "Factures à vérifier",
+      message:
+        `Tu as changé les dates ou le rythme de facturation du contrat.\n\n` +
+        `Factures impayées déjà émises, laissées telles quelles : ${numbers}.\n` +
+        `Vérifie qu'elles correspondent toujours.`,
+      confirmLabel: "OK",
+      cancelLabel: "",
+      variant: "warning",
+      icon: "🧾",
+    });
+    return;
+  }
+
+  const amount = Number(b.totalHT || 0) / getNumberOfInstallments(b);
+  showConfirmDialog({
+    title: "Mettre à jour les factures impayées ?",
+    message:
+      `Le prix du contrat a changé.\n\nFactures impayées : ${numbers}.\n` +
+      `Nouveau montant par facture : ${formatEuro(amount)} HT.\n\n` +
+      `Si elles sont déjà envoyées au client, garde-les telles quelles.`,
+    confirmLabel: "Mettre à jour",
+    cancelLabel: "Ne pas toucher",
+    variant: "warning",
+    icon: "🧾",
+    onConfirm: () => {
+      const ids = new Set(targets.map((d) => d.id));
+      const docs = getAllDocuments();
+      const changed = docs.filter((d) => ids.has(d.id) && isTarget(d));
+      changed.forEach((d) => {
+        d.prestations[0].qty = 1;
+        d.prestations[0].price = amount;
+        d.prestations[0].total = amount;
+        d.tvaRate = Number(b.tvaRate || 0);
+        _recomputeDocTotals(d);
+        d.updatedAt = new Date().toISOString();
+      });
+      saveDocuments(docs);
+      changed.forEach((d) => saveSingleDocumentToFirestore(d));
+      if (typeof loadDocumentsList === "function") loadDocumentsList();
+      showToast(`${changed.length} facture(s) mise(s) à jour`, "success");
+    },
+  });
 }
 
 
@@ -22984,6 +23630,7 @@ function saveContract() {
   const idx = list.findIndex((c) => c.id === contract.id);
 
   const isNew = idx === -1;
+  const _previous = isNew ? null : list[idx];
 
   // 4️⃣ Insert ou update local
   if (isNew) {
@@ -23000,6 +23647,7 @@ function saveContract() {
   }
 
   currentContractId = contract.id;
+  _clearFormDirty(); // enregistré → plus d'alerte « modifications non sauvegardées »
 
   // -----------------------------------------------------
   // 🔵 FACTURATION & DEVIS OBLIGATOIRE
@@ -23122,7 +23770,8 @@ function saveContract() {
     // Contrat existant, déjà signé → recalcul facturation
     rebuildContractInvoices(contract);
 
-    showToast("Contrat mis à jour et facturation recalculée", "success");
+    showToast("Contrat mis à jour (factures existantes conservées)", "success");
+    _offerContractRepricing(_previous, contract);
 
     return;
   }
@@ -23221,7 +23870,7 @@ function firstDayOfMonthISO(isoDate) {
   const d = new Date(isoDate + "T00:00:00");
   if (isNaN(d.getTime())) return "";
   d.setDate(1);
-  return d.toISOString().slice(0, 10);
+  return formatDateYMD(d);
 }
 
 function monthYearFr(isoDate) {
@@ -23310,8 +23959,8 @@ function formatNicePeriod(startISO, endRaw) {
   const endFR = end.toLocaleDateString("fr-FR", opts);
 
   const months = approxMonthsBetween(
-    start.toISOString().slice(0, 10),
-    end.toISOString().slice(0, 10),
+    formatDateYMD(start),
+    formatDateYMD(end),
   );
 
   return `du ${startFR} au ${endFR} (${months} mois)`;
@@ -23363,12 +24012,12 @@ function createTerminationInvoiceForContract(contract) {
   }
 
   // 2) Date de résiliation + préavis
-  let resISO = meta.resiliationDate || new Date().toISOString().slice(0, 10);
+  let resISO = meta.resiliationDate || formatDateYMD(new Date());
   let resDate = new Date(resISO + "T00:00:00");
   if (isNaN(resDate.getTime())) {
     resDate = new Date();
     resDate.setHours(0, 0, 0, 0);
-    resISO = resDate.toISOString().slice(0, 10);
+    resISO = formatDateYMD(resDate);
   }
 
   const who = meta.resiliationWho || "client";
@@ -23386,7 +24035,7 @@ function createTerminationInvoiceForContract(contract) {
   }
 
   const startISO = pr.startDate;
-  const effectiveEndISO = effectiveEnd.toISOString().slice(0, 10);
+  const effectiveEndISO = formatDateYMD(effectiveEnd);
 
   // 3) Calcul du nombre de mois été / hiver sur la période début -> résiliation+préavis
   const { monthsEte, monthsHiver } = computeMonthsEteHiverBetween(
@@ -23429,7 +24078,7 @@ function createTerminationInvoiceForContract(contract) {
   const totalTTC = remainingHT + tvaAmount;
 
   const number = getNextNumber("facture");
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const todayISO = formatDateYMD(new Date());
 
   // 💡 Date de facture = fin effective du contrat (sans aller dans le futur)
   const invoiceDateISO =
@@ -23541,7 +24190,7 @@ function createTerminationInvoiceSimple(contract) {
 
   const number = getNextNumber("facture");
 
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const todayISO = formatDateYMD(new Date());
 
   const subject = "Facture de clôture – Contrat d’entretien";
 
@@ -23625,7 +24274,7 @@ function resiliateCurrentContract() {
     contract.id;
 
   // 📅 Date proposée par défaut = aujourd'hui
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const todayISO = formatDateYMD(new Date());
 
   // On demande la vraie date de réception du recommandé
   // Formats acceptés :
@@ -23831,7 +24480,7 @@ function transformContractToInvoice() {
   const totalTTC = subtotal + tvaAmount;
 
   const number = getNextNumber("facture");
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const todayISO = formatDateYMD(new Date());
 
   // LIGNE NORMALE DE FACTURE — pas de prorata/preavis ici
   const prestations = [
@@ -23861,7 +24510,7 @@ function transformContractToInvoice() {
   const notes = baseNotesLines.join("\n");
 
   const facture = {
-    id: generateId(),
+    id: generateId("FAC"),
     type: "facture",
     number,
     date: todayISO,
@@ -23882,6 +24531,10 @@ function transformContractToInvoice() {
     tvaRate,
     tvaAmount,
     total: totalTTC,
+    totalTTC, // ⚠️ manquait : la facture comptait 0 € dans le CA et les impayés
+    siteName: s.name || "",
+    siteAddress: s.address || "",
+    conditionsType: pr.clientType === "syndic" ? "agence" : "particulier",
     notes,
     paid: false,
     paymentMode: "",
@@ -25131,25 +25784,39 @@ function renewContract(id) {
   const pr = oldContract.pricing || {};
 
   // ---- 1) Calcul nouvelle date de début ----
-  let newStart;
-  if (pr.endDateLabel && pr.endDateLabel.includes("/")) {
-    const iso = parseFrenchDate(pr.endDateLabel);
-    newStart = new Date(iso + "T00:00:00");
-  } else {
-    newStart = new Date(pr.endDateLabel || new Date());
-  }
+  const newStart = new Date(getContractEndDate(oldContract) || new Date());
   newStart.setDate(newStart.getDate() + 1);
-  const newStartISO = newStart.toISOString().slice(0, 10);
+  const newStartISO = formatDateYMD(newStart);
 
   // ---- 2) Créer le nouveau contrat ----
   const newContract = JSON.parse(JSON.stringify(oldContract));
   newContract.id = Date.now().toString();
   newContract.createdAt = new Date().toISOString();
 
-  newContract.pricing.startDate = newStartISO;
+  newContract.number = getNextContractNumber(); // la copie gardait le n° de l'ancien
+
+  // Nouvelle période : la copie gardait les dates de fin de l'ancien contrat
+  // → le contrat renouvelé apparaissait aussitôt « terminé ».
+  const npr = (newContract.pricing = newContract.pricing || {});
+  const _hadExactDates = Array.isArray(npr.customPassageDates) && npr.customPassageDates.length > 0;
+  npr.startDate = newStartISO;
+  npr.nextInvoiceDate = "";
+  npr.endDateISO = "";
+  npr.endDateLabel = "";
+  const newEnd = getContractEndDate(newContract);
+  const newEndISO = newEnd ? formatDateYMD(newEnd) : "";
+  npr.endDateLabel = newEndISO;
+  if (npr.customDates) npr.endDateISO = newEndISO;
+  npr.customPassageDates = [];
+  if (newEnd) {
+    npr.periodLabel =
+      `${newStart.toLocaleDateString("fr-FR")} → ${newEnd.toLocaleDateString("fr-FR")}`;
+  }
 
   newContract.status = "en_cours";
   newContract.meta = newContract.meta || {};
+  delete newContract.meta.forceStatus;
+  delete newContract.meta.renewedTo;
   newContract.meta.renewedFrom = oldContract.id;
 
   // ---- 3) L'ancien contrat passe IMMÉDIATEMENT en TERMINÉ ----
@@ -25184,6 +25851,19 @@ function renewContract(id) {
     showToast("Contrat renouvelé + facture de clôture créée !");
   } else {
     showToast("Contrat renouvelé !");
+  }
+
+  if (_hadExactDates) {
+    showConfirmDialog({
+      title: "Dates de passage à saisir",
+      message:
+        "L'ancien contrat avait un calendrier de passages exact.\n" +
+        "Saisis les nouvelles dates dans le contrat renouvelé, puis enregistre.",
+      confirmLabel: "OK",
+      cancelLabel: "",
+      variant: "info",
+      icon: "📅",
+    });
   }
 }
 
@@ -25248,7 +25928,8 @@ function openContractSchedulePopup() {
   if (!endISO && startISO && pr.durationMonths) {
     const d = new Date(startISO + "T00:00:00");
     d.setMonth(d.getMonth() + Number(pr.durationMonths || 0));
-    endISO = d.toISOString().slice(0, 10);
+    d.setDate(d.getDate() - 1); // dernier jour inclus
+    endISO = formatDateYMD(d);
   }
 
   const startLabel = formatDateFr(pr.startDate);
@@ -25365,8 +26046,7 @@ function buildContractSchedule(contract) {
     first.setHours(0, 0, 0, 0);
 
     for (let i = 0; i < n; i++) {
-      const d = new Date(first);
-      d.setMonth(first.getMonth() + i);
+      const d = _plusMonths(first, i);
 
       if (d > contractEnd) break;
 
@@ -25531,7 +26211,7 @@ function buildContractSchedule(contract) {
   }
 
   // 🎨 Ajustement des couleurs uniquement pour les contrats SYNDIC
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const todayISO = formatDateYMD(new Date());
   const today = new Date(todayISO + "T00:00:00");
 
   if (clientType === "syndic") {
@@ -25842,7 +26522,7 @@ function buildOriginDevisNote(contract) {
   return `Facture générée automatiquement à partir du devis ${devisNum}.`;
 }
 
-function generateImmediateBilling(contract) {
+function generateImmediateBilling(contract, allowFuture = false) {
   const pr = contract.pricing || {};
   const c = contract.client || {};
   const s = contract.site || {};
@@ -25856,11 +26536,11 @@ function generateImmediateBilling(contract) {
   // 🏢 SYNDIC → jamais de facture immédiate
   if (clientType === "syndic") return null;
 
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const todayISO = formatDateYMD(new Date());
   const startISO = pr.startDate || todayISO;
 
   // ⛔ Si le contrat commence dans le futur -> pas de facture immédiate
-  if (startISO > todayISO) return null;
+  if (startISO > todayISO && !allowFuture) return null;
 
   // 📅 Date de la facture initiale = date exacte de début
   const invoiceDateISO = startISO;
@@ -25933,7 +26613,8 @@ lineDesc = `${serviceLabel} – mois ${withDeOrDApostrophe(moisLabel)} – éch�
     .join("\n");
 
   return {
-    id: generateId("FAC"),
+    // Id fixe : deux appareils qui créent cette facture écrivent la même fiche
+    id: "FAC-" + (contract.id || Date.now()) + "-INIT",
     type: "facture",
     number,
     date: invoiceDateISO,
@@ -26045,7 +26726,7 @@ function createAutomaticInvoice(contract) {
   if (isNaN(nextDate.getTime())) return null;
 
   const number = getNextNumber("facture");
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const todayISO = formatDateYMD(new Date());
 
   const tvaRate = Number(pr.tvaRate) || 0;
 
@@ -26102,38 +26783,12 @@ function createAutomaticInvoice(contract) {
     let stepMonths = getBillingStepMonths(mode);
     if (!stepMonths) stepMonths = duration;
 
-    // Reconstruire la période [periodStart, periodEnd] correspondant à nextISO
-    let periodStart = new Date(start);
-    let periodEnd = null;
-    let found = false;
-
-    for (let i = 1; i <= totalInstallments; i++) {
-      const endCandidate = new Date(start);
-      endCandidate.setMonth(endCandidate.getMonth() + stepMonths * i);
-      endCandidate.setDate(0);
-
-      const isoCandidate = endCandidate.toISOString().slice(0, 10);
-
-      if (isoCandidate === nextISO) {
-        periodEnd = endCandidate;
-        found = true;
-        break;
-      } else if (isoCandidate < nextISO) {
-        periodStart = new Date(endCandidate);
-        periodStart.setDate(periodStart.getDate() + 1);
-      }
-    }
-
-    if (!found || !periodEnd) {
-      const prevStart = new Date(nextDate);
-      prevStart.setDate(1);
-      const prevEnd = new Date(prevStart);
-      prevEnd.setMonth(prevStart.getMonth() + 1);
-      prevEnd.setDate(0);
-
-      periodStart = prevStart;
-      periodEnd = prevEnd;
-    }
+    // Période facturée : de l'échéance précédente à la veille de celle-ci
+    let k = 1;
+    while (k < totalInstallments && formatDateYMD(_plusMonths(start, stepMonths * k)) < nextISO) k++;
+    const periodStart = _plusMonths(start, stepMonths * (k - 1));
+    let periodEnd = _plusMonths(start, stepMonths * k);
+    periodEnd.setDate(periodEnd.getDate() - 1);
 
     if (periodEnd > contractEnd) periodEnd = new Date(contractEnd);
 
@@ -26328,23 +26983,24 @@ function invoiceNextContractInstallmentNow(contractId) {
   }
 
   // S'assurer d'une date d'échéance à facturer
-  if (!pr.nextInvoiceDate) {
-    pr.nextInvoiceDate = (typeof computeNextInvoiceDate === "function") ? (computeNextInvoiceDate(contract) || "") : "";
-    contract.pricing = pr;
-  }
+  pr.nextInvoiceDate = _expectedNextInvoiceDate(contract);
+  contract.pricing = pr;
   if (!pr.nextInvoiceDate) {
     showConfirmDialog({ title: "Échéance introuvable", message: "Impossible de déterminer l'échéance à facturer.", confirmLabel: "OK", cancelLabel: "", variant: "warning", icon: "🧾" });
     return;
   }
 
-  const fac = createAutomaticInvoice(contract);
+  const fac =
+    already === 0 && pr.clientType !== "syndic"
+      ? generateImmediateBilling(contract, true)
+      : createAutomaticInvoice(contract);
   if (!fac) {
     showConfirmDialog({ title: "Rien à facturer", message: "Cette échéance semble déjà facturée.", confirmLabel: "OK", cancelLabel: "", variant: "info", icon: "ℹ️" });
     return;
   }
 
   // 🗓️ On émet la facture aujourd'hui (jamais une date future)
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const todayISO = formatDateYMD(new Date());
   if (fac.date && fac.date > todayISO) fac.date = todayISO;
 
   const docs = getAllDocuments();
@@ -26353,7 +27009,7 @@ function invoiceNextContractInstallmentNow(contractId) {
   if (typeof saveSingleDocumentToFirestore === "function") saveSingleDocumentToFirestore(fac);
 
   // Avancer à l'échéance suivante
-  contract.pricing.nextInvoiceDate = (typeof computeNextInvoiceDate === "function") ? (computeNextInvoiceDate(contract) || "") : "";
+  contract.pricing.nextInvoiceDate = _expectedNextInvoiceDate(contract);
   const all = getAllContracts().map((c) => (c.id === contract.id ? contract : c));
   saveContracts(all);
   if (typeof saveSingleContractToFirestore === "function") saveSingleContractToFirestore(contract);
@@ -26366,92 +27022,82 @@ function invoiceNextContractInstallmentNow(contractId) {
 }
 
 function checkScheduledInvoices() {
-  let docs = getAllDocuments();
+  // Jamais sur une copie locale peut-être ancienne (voir _cloudDataIsFresh)
+  if (!_cloudDataIsFresh()) return;
+
   const contracts = getAllContracts();
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const changedContracts = [];
+  let created = 0;
+  let toConfirm = null;
 
   contracts.forEach((contract) => {
-    if (contract.status === CONTRACT_STATUS.RESILIE) {
-      return;
-    }
+    if (contract.status === CONTRACT_STATUS.RESILIE) return;
     const pr = contract.pricing || {};
-    // ✅ NE RIEN FACTURER tant que le contrat n'est pas signé ET qu'aucun devis accepté n'est lié
-    if (!contract.signature && !isDevisAcceptedForContract(contract)) {
-      return;
-    }
-
-    const clientType = pr.clientType || "particulier";
-    const mode = pr.billingMode || "annuel";
-
-    const status = computeContractStatus(contract);
-    // ⛔ Si un devis est obligatoire mais pas encore accepté → aucune facture auto
-    const devisNeeded = isDevisObligatoireForContract(contract);
-    const devisOK = isDevisAcceptedForContract(contract);
-    if (devisNeeded && !devisOK) {
-      return;
-    }
-
     if (!pr.billingMode) return;
 
-    const totalInstallments = getNumberOfInstallments(pr);
-    let installmentsCount = countContractInstallmentInvoices(contract.id);
+    // ✅ NE RIEN FACTURER tant que le contrat n'est pas signé ou son devis accepté
+    const devisOK = isDevisAcceptedForContract(contract);
+    if (!contract.signature && !devisOK) return;
+    // ⛔ Devis obligatoire mais pas encore accepté → aucune facture auto
+    if (isDevisObligatoireForContract(contract) && !devisOK) return;
 
-    // 🔧 Auto-réparation : si nextInvoiceDate est vide mais qu'on peut facturer,
-    //    on le recalcule (cas des contrats sauvegardés avant la signature/acceptation devis)
-    if (!pr.nextInvoiceDate && installmentsCount < totalInstallments) {
-      pr.nextInvoiceDate = computeNextInvoiceDate(contract) || "";
-      if (pr.nextInvoiceDate) {
-        contract.pricing = pr;
-        const _allC = getAllContracts().map((c) => c.id === contract.id ? contract : c);
-        saveContracts(_allC);
+    // Plusieurs échéances en retard d'un coup : on demande, on ne crée rien en silence
+    const missing = _missingInstallments(contract);
+    if (missing > 1) {
+      if (!toConfirm && Number(contract.meta?.catchUpAsked || 0) !== missing) {
+        toConfirm = { id: contract.id, name: contract.client?.name || "", missing };
       }
+      return;
     }
 
-    // 🧮 Calcul de la fin de contrat (optionnel, tu peux le garder si tu l'utilises ailleurs)
-    let limitISO = todayISO;
-    if (pr.startDate && pr.durationMonths) {
-      const start = new Date(pr.startDate + "T00:00:00");
-      if (!isNaN(start.getTime())) {
-        const contractEnd = new Date(start);
-        contractEnd.setMonth(
-          contractEnd.getMonth() + Number(pr.durationMonths || 0),
-        );
-        contractEnd.setDate(0); // fin du dernier mois
-        const endISO = contractEnd.toISOString().slice(0, 10);
-        if (endISO < limitISO) {
-          limitISO = endISO;
-        }
-      }
-    }
-
-    // 🔁 Rattrapage : uniquement pour les factures dont la date ≤ aujourd'hui
-    while (
-      pr.nextInvoiceDate &&
-      pr.nextInvoiceDate <= todayISO &&
-      installmentsCount < totalInstallments
-    ) {
-      const fac = createAutomaticInvoice(contract);
-      if (!fac) break;
-
-      docs.push(fac);
-      saveDocuments(docs);
-
-      if (typeof saveSingleDocumentToFirestore === "function") {
-        saveSingleDocumentToFirestore(fac);
-      }
-
-      installmentsCount++;
-
-      contract.pricing.nextInvoiceDate = computeNextInvoiceDate(contract) || "";
-      if (!contract.pricing.nextInvoiceDate) break;
-    }
+    const before = pr.nextInvoiceDate || "";
+    created += _catchUpContractInvoices(contract);
+    if ((contract.pricing.nextInvoiceDate || "") !== before) changedContracts.push(contract);
   });
 
-  saveContracts(contracts);
+  if (changedContracts.length) {
+    saveContracts(contracts);
+    // Sans cet envoi, la synchro ramenait l'ancienne date et l'échéancier se bloquait
+    changedContracts.forEach((c) => saveSingleContractToFirestore(c));
+  }
 
-  // Rafraîchir la liste si des factures ont été générées
-  if (typeof loadDocumentsList === "function") loadDocumentsList();
-  if (typeof refreshHomeStats === "function") refreshHomeStats();
+  if (created) {
+    if (typeof loadDocumentsList === "function") loadDocumentsList();
+    if (typeof refreshHomeStats === "function") refreshHomeStats();
+    if (typeof showToast === "function") {
+      showToast(`${created} facture(s) de contrat générée(s)`, "info");
+    }
+  }
+
+  if (toConfirm) _askContractCatchUp(toConfirm);
+}
+
+function _askContractCatchUp({ id, name, missing }) {
+  showConfirmDialog({
+    title: "Échéances non facturées",
+    message:
+      `Contrat de ${name} : ${missing} échéances passées n'ont pas de facture.\n\n` +
+      `Si tu les as facturées autrement, choisis « Ne rien créer ».`,
+    confirmLabel: `Créer les ${missing} factures`,
+    cancelLabel: "Ne rien créer",
+    variant: "warning",
+    icon: "🧾",
+    onConfirm: () => {
+      const contract = getContract(id);
+      if (!contract) return;
+      rebuildContractInvoices(contract);
+      if (typeof loadDocumentsList === "function") loadDocumentsList();
+      if (typeof refreshHomeStats === "function") refreshHomeStats();
+    },
+    onCancel: () => {
+      // On ne repose la question que si une nouvelle échéance s'ajoute
+      const contract = getContract(id);
+      if (!contract) return;
+      contract.meta = { ...(contract.meta || {}), catchUpAsked: missing };
+      saveContracts(getAllContracts().map((c) => (c.id === id ? contract : c)));
+      saveSingleContractToFirestore(contract);
+    },
+  });
 }
 
 
@@ -26927,22 +27573,8 @@ window.onload = function () {
   if (typeof updateButtonColors === "function") updateButtonColors();
   if (typeof showHome === "function") showHome();
 
-  // 🔢 Corrige d'éventuels doublons de numéro de facture (collisions multi-appareils)
-  if (typeof fixDuplicateInvoiceNumbers === "function") {
-    try { fixDuplicateInvoiceNumbers(); } catch (e) {}
-  }
-
-  // 🔴 Devis dont la validité est dépassée → passage automatique en « Expiré »
-  if (typeof checkExpiredDevis === "function") {
-    checkExpiredDevis();
-  }
-
-  if (
-    typeof checkScheduledInvoices === "function" &&
-    typeof countContractInstallmentInvoices === "function"
-  ) {
-    checkScheduledInvoices();
-  }
+  // 🔢 Doublons de n°, devis expirés et échéances de contrat : lancés par
+  //    _runDataChecks(), une fois les données à jour du serveur reçues.
 
   const subjectInput = document.getElementById("docSubject");
   if (subjectInput && !subjectInput.dataset.boundManualFlag) {
@@ -26999,6 +27631,7 @@ window.addEventListener("online", () => {
     setTimeout(() => { try { if (db) processSyncQueue(); } catch (e) {} }, 1500);
   } else {
     processSyncQueue();
+    _runChecksWhenCloudReady();
   }
 });
 

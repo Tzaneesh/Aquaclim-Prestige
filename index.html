@@ -206,6 +206,12 @@
         <div id="proAgenda" class="pro-agenda"></div>
       </div>
 
+      <!-- Bloc Matériel -->
+      <div class="pro-block" onclick="scrollToMateriel()">
+        <div class="pro-block-head">📦 Matériel <span class="pro-chevron">›</span></div>
+        <div class="pro-materiel-line" id="proMateriel">–</div>
+      </div>
+
       <!-- Bloc À encaisser -->
       <div class="pro-block pro-block--relance" onclick="openFromHome('facture')">
         <div class="pro-block-head">🔴 À encaisser <span class="pro-chevron">›</span></div>
@@ -483,6 +489,8 @@
             onclick="sendPlanningRecapWhatsApp()">
       💬 Récap WhatsApp
     </button>
+    <button type="button" class="btn btn-secondary btn-small no-print" id="materielJumpBtn"
+            onclick="scrollToMateriel()">📦 Matériel</button>
   </div>
 
 <div class="planning-layout">
@@ -506,16 +514,21 @@
   <div class="materiel-add">
     <input type="text" id="materielInput"
            placeholder="Ex : 2 cartouches filtre, 1 caisson VMC…"
-           onkeydown="if(event.key==='Enter'){ event.preventDefault(); document.getElementById('materielDevis').focus(); }">
+           aria-label="Matériel à commander"
+           onkeydown="if(event.key==='Enter'){ event.preventDefault(); addMateriel(); }">
     <div class="materiel-add-row2">
-      <input type="text" id="materielDevis" list="materielDevisList"
-             placeholder="Devis / client (facultatif)"
-             onkeydown="if(event.key==='Enter'){ event.preventDefault(); addMateriel(); }">
-      <datalist id="materielDevisList"></datalist>
-      <button type="button" class="btn btn-primary btn-small" onclick="addMateriel()">➕ Ajouter</button>
+      <select id="materielDevis" aria-label="Devis concerné"
+              onchange="onMaterielDevisChange('materielDevis','materielDevisLibre')"></select>
+      <button type="button" class="btn btn-primary btn-small" onclick="addMateriel()">Ajouter</button>
     </div>
+    <input type="text" id="materielDevisLibre" class="hidden" aria-label="Nom du client ou du chantier"
+           placeholder="Nom du client ou du chantier"
+           onkeydown="if(event.key==='Enter'){ event.preventDefault(); addMateriel(); }">
   </div>
+  <div id="materielFilters" class="materiel-filters hidden"></div>
   <div id="materielGroups" class="materiel-groups"></div>
+  <button type="button" id="materielShare" class="btn btn-secondary btn-small materiel-share hidden"
+          onclick="shareMaterielOrder()">📋 Envoyer / copier la liste à commander</button>
   <p id="materielEmpty" class="materiel-empty">Rien à commander pour le moment. 👍</p>
 </div>
 
@@ -2176,7 +2189,6 @@
         id="ctTva0"
         value="0"
         checked
-        onchange="onContractTvaRadioChange(0)"
       >
       0 %
     </label>
@@ -2187,7 +2199,6 @@
         name="ctTva"
         id="ctTva20"
         value="20"
-        onchange="onContractTvaRadioChange(20)"
       >
       20 %
     </label>
