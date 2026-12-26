@@ -500,16 +500,22 @@
 
 </div>
 
-<!-- 📦 Matériel à commander -->
+<!-- 📦 Matériel à commander (suivi par devis) -->
 <div class="card materiel-card">
   <h2 class="section-title">📦 Matériel à commander</h2>
   <div class="materiel-add">
     <input type="text" id="materielInput"
-           placeholder="Ex : 2 cartouches filtre, 1 pompe 0,75 cv…"
-           onkeydown="if(event.key==='Enter'){ event.preventDefault(); addMateriel(); }">
-    <button type="button" class="btn btn-primary btn-small" onclick="addMateriel()">➕ Ajouter</button>
+           placeholder="Ex : 2 cartouches filtre, 1 caisson VMC…"
+           onkeydown="if(event.key==='Enter'){ event.preventDefault(); document.getElementById('materielDevis').focus(); }">
+    <div class="materiel-add-row2">
+      <input type="text" id="materielDevis" list="materielDevisList"
+             placeholder="Devis / client (facultatif)"
+             onkeydown="if(event.key==='Enter'){ event.preventDefault(); addMateriel(); }">
+      <datalist id="materielDevisList"></datalist>
+      <button type="button" class="btn btn-primary btn-small" onclick="addMateriel()">➕ Ajouter</button>
+    </div>
   </div>
-  <ul id="materielList" class="materiel-list"></ul>
+  <div id="materielGroups" class="materiel-groups"></div>
   <p id="materielEmpty" class="materiel-empty">Rien à commander pour le moment. 👍</p>
 </div>
 

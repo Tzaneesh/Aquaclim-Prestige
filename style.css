@@ -2919,61 +2919,73 @@ body.dark-mode .ca-row--total td {
   border-top-color: #3a3a5c;
 }
 
-/* 📦 Matériel à commander */
-.materiel-add { display: flex; gap: 8px; margin-bottom: 12px; align-items: stretch; }
+/* 📦 Matériel à commander (suivi par devis) */
+.materiel-add { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
 .materiel-add input {
-  flex: 1 1 auto;
+  width: 100%;
   min-width: 0;
   padding: 9px 11px;
   border: 1px solid #cbd5e1;
   border-radius: 8px;
   font-size: 14px;
 }
-.materiel-add .btn { flex: 0 0 auto !important; width: auto !important; white-space: nowrap; }
-.materiel-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+.materiel-add-row2 { display: flex; gap: 8px; align-items: stretch; }
+.materiel-add-row2 input { flex: 1 1 auto; }
+.materiel-add-row2 .btn { flex: 0 0 auto !important; width: auto !important; white-space: nowrap; }
+
+.materiel-groups { display: flex; flex-direction: column; gap: 14px; }
+.mat-group { border: 1px solid #e5e7eb; border-radius: 12px; overflow: hidden; }
+.mat-group-title {
+  background: #f1f5f9;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #334155;
+  border-bottom: 1px solid #e5e7eb;
 }
-.materiel-item {
+.mat-item {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 10px;
   padding: 9px 12px;
-  background: #f8fafc;
-  border: 1px solid #e5e7eb;
-  border-radius: 10px;
+  border-bottom: 1px solid #f1f5f9;
 }
-.materiel-check {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+.mat-item:last-child { border-bottom: none; }
+.mat-status {
+  flex: 0 0 auto;
+  border: none;
+  border-radius: 999px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 700;
   cursor: pointer;
-  font-size: 14px;
-  color: #1f2937;
-  flex: 1;
+  white-space: nowrap;
+  min-width: 118px;
+  text-align: center;
 }
-.materiel-check input { width: 18px; height: 18px; flex: 0 0 auto; }
-.materiel-item.done .materiel-check span { text-decoration: line-through; color: #9ca3af; }
-.materiel-del {
+.mst-acom { background: #fee2e2; color: #b91c1c; }
+.mst-com  { background: #ffedd5; color: #c2410c; }
+.mst-liv  { background: #dbeafe; color: #1d4ed8; }
+.mst-done { background: #dcfce7; color: #15803d; }
+.mat-text { flex: 1; font-size: 14px; color: #1f2937; }
+.mat-del {
+  flex: 0 0 auto;
   background: none;
   border: none;
   color: #ef4444;
-  font-size: 16px;
+  font-size: 15px;
   cursor: pointer;
-  padding: 4px 8px;
+  padding: 4px 6px;
   border-radius: 6px;
-  flex: 0 0 auto;
 }
-.materiel-del:hover { background: #fee2e2; }
+.mat-del:hover { background: #fee2e2; }
 .materiel-empty { color: #94a3b8; font-size: 13px; margin: 4px 0; }
-body.dark-mode .materiel-item { background: #252540; border-color: #3a3a5c; }
-body.dark-mode .materiel-check { color: #e5e7eb; }
+
 body.dark-mode .materiel-add input { background: #252540; border-color: #3a3a5c; color: #e5e7eb; }
+body.dark-mode .mat-group { border-color: #3a3a5c; }
+body.dark-mode .mat-group-title { background: #252540; color: #e5e7eb; border-bottom-color: #3a3a5c; }
+body.dark-mode .mat-item { border-bottom-color: #2a2a45; }
+body.dark-mode .mat-text { color: #e5e7eb; }
 
 /* ============================================================
    📱 VUE D'ENSEMBLE PRO — iPhone uniquement (masquée sur PC)

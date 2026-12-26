@@ -4494,18 +4494,39 @@ function _saveAcreSettings() {
   if (typeof renderCAReport === "function") renderCAReport();
 }
 
-// ======================= 📦 MATÉRIEL À COMMANDER =======================
+// ======================= 📦 MATÉRIEL À COMMANDER (suivi par devis) =======================
+var _MATERIEL_STATUSES = ["a_commander", "commande", "en_livraison", "livre"];
+var _MATERIEL_STATUS_META = {
+  a_commander:  { label: "🔴 À commander", cls: "mst-acom" },
+  commande:     { label: "🟠 Commandé",     cls: "mst-com" },
+  en_livraison: { label: "🔵 En livraison", cls: "mst-liv" },
+  livre:        { label: "🟢 Livré",        cls: "mst-done" },
+};
+
 function getMateriel() {
-  try {
-    return JSON.parse(localStorage.getItem("materielACommander") || "[]") || [];
-  } catch (e) {
-    return [];
-  }
+  let list = [];
+  try { list = JSON.parse(localStorage.getItem("materielACommander") || "[]") || []; }
+  catch (e) { list = []; }
+  // Migration des anciennes lignes {text, done} vers le nouveau format
+  list = list.map((it) => {
+    if (!it || typeof it !== "object") return it;
+    if (!it.status) {
+      return {
+        id: it.id || ("mat-" + Date.now() + "-" + Math.floor(Math.random() * 1000)),
+        text: it.text || "",
+        status: it.done ? "livre" : "a_commander",
+        devisId: it.devisId || null,
+        devisLabel: it.devisLabel || "",
+        createdAt: it.createdAt || Date.now(),
+      };
+    }
+    return it;
+  });
+  return list;
 }
+
 function saveMateriel(list) {
-  try {
-    localStorage.setItem("materielACommander", JSON.stringify(list));
-  } catch (e) {}
+  try { localStorage.setItem("materielACommander", JSON.stringify(list)); } catch (e) {}
   // 🔄 Synchro multi-appareils via le doc config (comme la signature)
   try {
     if (db) {
@@ -4515,49 +4536,132 @@ function saveMateriel(list) {
   } catch (e) {}
   renderMaterielList();
 }
-function renderMaterielList() {
-  const ul = document.getElementById("materielList");
-  const empty = document.getElementById("materielEmpty");
-  if (!ul) return;
-  const list = getMateriel();
-  ul.innerHTML = "";
-  if (!list.length) {
-    if (empty) empty.style.display = "block";
-    return;
-  }
-  if (empty) empty.style.display = "none";
-  list.forEach((it) => {
-    const li = document.createElement("li");
-    li.className = "materiel-item" + (it.done ? " done" : "");
-    li.innerHTML =
-      `<label class="materiel-check"><input type="checkbox" ${it.done ? "checked" : ""} onchange="toggleMateriel('${it.id}')"><span>${escapeHtml(it.text)}</span></label>` +
-      `<button type="button" class="materiel-del" title="Supprimer" onclick="removeMateriel('${it.id}')">✖</button>`;
-    ul.appendChild(li);
+
+// Index des devis : { id, label ("Client — N°"), status }
+function _materielDevisIndex() {
+  const idx = [];
+  let docs = [];
+  try { docs = (typeof getAllDocuments === "function") ? getAllDocuments() : []; } catch (e) {}
+  docs.forEach((d) => {
+    if (!d || d.type !== "devis") return;
+    const client = (d.client && d.client.name) || d.clientName || "Client";
+    const num = d.number || "";
+    const label = num ? (client + " — " + num) : client;
+    idx.push({ id: d.id, label: label, status: (d.status || "en_attente") });
   });
+  return idx;
 }
+
+// Remplit la liste déroulante avec les devis encore actifs
+function populateMaterielDevisList() {
+  const dl = document.getElementById("materielDevisList");
+  if (!dl) return;
+  const actifs = _materielDevisIndex().filter(
+    (x) => ["cloture", "refuse", "expire"].indexOf((x.status || "").toLowerCase()) === -1
+  );
+  dl.innerHTML = actifs.map((x) => `<option value="${escapeHtml(x.label)}"></option>`).join("");
+}
+
 function addMateriel() {
   const inp = document.getElementById("materielInput");
+  const dinp = document.getElementById("materielDevis");
   if (!inp) return;
   const text = (inp.value || "").trim();
-  if (!text) return;
+  if (!text) { inp.focus(); return; }
+  const devisTxt = dinp ? (dinp.value || "").trim() : "";
+
+  // Si le texte saisi correspond à un devis connu, on le relie (id) pour la suppression auto
+  let devisId = null, devisLabel = devisTxt;
+  if (devisTxt) {
+    const match = _materielDevisIndex().find(
+      (x) => x.label.toLowerCase() === devisTxt.toLowerCase()
+    );
+    if (match) { devisId = match.id; devisLabel = match.label; }
+  }
+
   const list = getMateriel();
   list.push({
     id: "mat-" + Date.now() + "-" + Math.floor(Math.random() * 1000),
     text: text,
-    done: false,
+    status: "a_commander",
+    devisId: devisId,
+    devisLabel: devisLabel,
+    createdAt: Date.now(),
   });
   inp.value = "";
+  if (dinp) dinp.value = "";
   saveMateriel(list);
   inp.focus();
 }
-function toggleMateriel(id) {
+
+// Fait avancer le statut (cycle À commander → Commandé → En livraison → Livré → …)
+function cycleMateriel(id) {
   const list = getMateriel();
   const it = list.find((x) => x.id === id);
-  if (it) it.done = !it.done;
+  if (!it) return;
+  let i = _MATERIEL_STATUSES.indexOf(it.status);
+  if (i < 0) i = 0;
+  it.status = _MATERIEL_STATUSES[(i + 1) % _MATERIEL_STATUSES.length];
   saveMateriel(list);
 }
+
 function removeMateriel(id) {
   saveMateriel(getMateriel().filter((x) => x.id !== id));
+}
+
+function renderMaterielList() {
+  const wrap = document.getElementById("materielGroups");
+  const empty = document.getElementById("materielEmpty");
+  populateMaterielDevisList();
+  if (!wrap) return;
+
+  let list = getMateriel();
+
+  // 🧹 Suppression auto : retire les lignes dont le devis est CLÔTURÉ
+  try {
+    const statusById = {};
+    _materielDevisIndex().forEach((x) => { statusById[x.id] = (x.status || "").toLowerCase(); });
+    const before = list.length;
+    list = list.filter((it) => !(it.devisId && statusById[it.devisId] === "cloture"));
+    if (list.length !== before) {
+      try { localStorage.setItem("materielACommander", JSON.stringify(list)); } catch (e) {}
+      try { if (db) db.collection("config").doc("companySettings").set({ materielACommander: list }, { merge: true }).catch(() => {}); } catch (e) {}
+    }
+  } catch (e) {}
+
+  if (!list.length) {
+    wrap.innerHTML = "";
+    if (empty) empty.style.display = "block";
+    return;
+  }
+  if (empty) empty.style.display = "none";
+
+  // Regroupe par devis (devisLabel, ou "Sans devis")
+  const groups = {};
+  const order = [];
+  list.forEach((it) => {
+    const key = (it.devisLabel && it.devisLabel.trim()) ? it.devisLabel.trim() : "__none__";
+    if (!groups[key]) { groups[key] = []; order.push(key); }
+    groups[key].push(it);
+  });
+
+  let html = "";
+  order.forEach((key) => {
+    const items = groups[key];
+    const title = key === "__none__" ? "📋 Sans devis" : "📄 " + escapeHtml(key);
+    html += `<div class="mat-group">`;
+    html += `<div class="mat-group-title">${title}</div>`;
+    items.forEach((it) => {
+      const meta = _MATERIEL_STATUS_META[it.status] || _MATERIEL_STATUS_META.a_commander;
+      html += `<div class="mat-item">` +
+        `<button type="button" class="mat-status ${meta.cls}" onclick="cycleMateriel('${it.id}')" title="Appuie pour changer le statut">${meta.label}</button>` +
+        `<span class="mat-text">${escapeHtml(it.text)}</span>` +
+        `<button type="button" class="mat-del" title="Supprimer" onclick="removeMateriel('${it.id}')">✖</button>` +
+        `</div>`;
+    });
+    html += `</div>`;
+  });
+  wrap.innerHTML = html;
 }
 
 /**
