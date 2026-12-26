@@ -2789,6 +2789,7 @@ body.dark-mode #planningClientSuggestions .pcs-item:active { background: #2a3f5f
 
 /* 🧾 Montants à recopier sur l'Urssaf */
 .urssaf-panel {
+  scroll-margin-top: 130px;
   margin: 4px 0 18px;
   border: 1px solid #bcd7f5;
   background: #f5faff;
@@ -2882,6 +2883,59 @@ body.dark-mode .urssaf-row small { color: #a8b3c4; }
 body.dark-mode .urssaf-row { border-color: #2f4a6b; }
 body.dark-mode .urssaf-nav button,
 body.dark-mode .urssaf-copy { background: #252540; border-color: #4a6fa0; color: #cfe5ff; }
+.urssaf-declare { width: 100%; margin-bottom: 8px; }
+.urssaf-import { display: block; margin: 4px 0 10px; font-size: 13px; }
+.urssaf-import input { display: block; width: 100%; margin-top: 6px; font-size: 13px; }
+.urssaf-done {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #dcfce7;
+  color: #14532d;
+  font-size: 14px;
+}
+.urssaf-done .mat-mini { margin-left: auto; }
+.urssaf-diff {
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fef3c7;
+  color: #78350f;
+  font-size: 14px;
+  line-height: 1.45;
+}
+.urssaf-diff strong { display: block; }
+.urssaf-diff > div { margin-top: 8px; }
+body.dark-mode .urssaf-done { background: #1f3a2a; color: #bbf7d0; }
+body.dark-mode .urssaf-diff { background: #3f3216; color: #fde68a; }
+
+/* Rappels de l'accueil */
+.home-reminders { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); align-items: start; gap: 12px; margin-bottom: 12px; }
+.home-reminders:empty { display: none; }
+.home-reminder { cursor: default; }
+.home-reminder.pro-block:active { transform: none; }
+.home-reminder--urssaf { border-color: #f59e0b; }
+.hr-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid #eef2f7; font-size: 14px; }
+.hr-row > div { min-width: 0; }
+.hr-row strong { display: block; color: #1e293b; }
+.hr-row strong::first-letter { text-transform: uppercase; }
+.hr-row small { color: #64748b; font-size: 13px; }
+.hr-row small.hr-late { color: #b91c1c; font-weight: 700; }
+.hr-row.is-done { opacity: 0.65; }
+body.dark-mode .hr-row { border-top-color: #2a2a45; }
+body.dark-mode .hr-row strong { color: #e5e7eb; }
+body.dark-mode .hr-row small { color: #a3adbd; }
+body.dark-mode .hr-row small.hr-late { color: #f87171; }
+
+/* Avoirs et factures annulées */
+.badge-avoir { background: #e2e8f0; color: #334155; }
+.mdoc-card--avoir { border-left: 5px solid #94a3b8; }
+#margeRateHint { display: block; font-size: 12px; color: #64748b; }
+body.dark-mode #margeRateHint { color: #a3adbd; }
 
 /* 🧮 Carte "Ce qu'il te reste" (URSSAF + impôts) */
 .ca-net-panel {
