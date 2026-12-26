@@ -5154,6 +5154,155 @@ function renderMaterielList() {
   }
 }
 
+// ======================= 🧾 DÉCLARATION URSSAF (ventes / prestations) =======================
+function _isGoodsLine(p) {
+  return !!p && (p.kind === "produits" || p.kind === "fournitures");
+}
+
+// Répartit une facture entre ventes (produits, fournitures) et prestations.
+// Montants HT après remise ; ventes + prestations = toujours le total de la facture.
+function splitInvoiceUrssaf(d) {
+  const net = Math.round(((Number(d.totalTTC) || 0) - (Number(d.tvaAmount) || 0)) * 100) / 100;
+  if (localStorage.getItem("urssafSplit") === "0") return { goods: 0, services: net };
+  const raw = (d.prestations || [])
+    .filter(_isGoodsLine)
+    .reduce((s, p) => s + (Number(p.total) || 0), 0);
+  const afterDiscount = raw * (1 - (Number(d.discountRate) || 0) / 100);
+  const goods = Math.round(Math.min(Math.max(afterDiscount, 0), Math.max(net, 0)) * 100) / 100;
+  return { goods, services: Math.round((net - goods) * 100) / 100 };
+}
+
+let _urssafPeriod = null; // premier mois affiché, compté en année * 12 + mois
+
+function _urssafStep() {
+  return localStorage.getItem("urssafFreq") === "trimestre" ? 3 : 1;
+}
+
+// Formation professionnelle (CFP), en plus des cotisations et jamais réduite par l'ACRE
+const URSSAF_CFP_RATE = 0.3;
+
+// Taux de cotisations appliqué : l'Urssaf arrondit le taux ACRE au dixième (12,3 % → 6,2 %)
+function _urssafRate(rate, acre) {
+  return acre ? Math.round(rate * 5 + 1e-9) / 10 : rate;
+}
+
+function _urssafDueDate(start, step) {
+  const next = start + step; // mois qui suit la période
+  return new Date(Math.floor(next / 12), (next % 12) + 1, 0); // son dernier jour
+}
+
+// Période à déclarer en ce moment, sinon la période en cours
+function _urssafDefaultPeriod(step) {
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const cur = now.getFullYear() * 12 + now.getMonth();
+  const start = cur - (cur % step);
+  return today <= _urssafDueDate(start - step, step) ? start - step : start;
+}
+
+function computeUrssafPeriod(start, step) {
+  const res = { goods: 0, services: 0, count: 0, lines: [], contrib: 0 };
+  const rateS = Number(localStorage.getItem("caUrssafRate") ?? 21.2) || 0;
+  const rateG = Number(localStorage.getItem("caUrssafSaleRate") ?? 12.3) || 0;
+  const bases = []; // une base par activité, avec et sans ACRE
+  const addBase = (rate, acre, amount) => {
+    const b = bases.find((x) => x.rate === rate && x.acre === acre);
+    if (b) b.amount += amount;
+    else bases.push({ rate, acre, amount });
+  };
+  getAllDocuments().forEach((d) => {
+    if (!d || d.type !== "facture" || !d.paid) return;
+    const [y, m] = String(d.paymentDate || d.date || "").split("-").map(Number);
+    const idx = y * 12 + (m - 1);
+    if (!(idx >= start && idx < start + step)) return;
+    const s = splitInvoiceUrssaf(d);
+    res.goods += s.goods;
+    res.services += s.services;
+    res.count += 1;
+    const acre = _acreActive(y, m - 1);
+    addBase(rateG, acre, s.goods);
+    addBase(rateS, acre, s.services);
+    if (s.goods) {
+      (d.prestations || []).filter(_isGoodsLine).forEach((p) => res.lines.push({
+        number: d.number || "",
+        desc: String(p.desc || "").split("\n")[0],
+        total: Number(p.total) || 0,
+      }));
+    }
+  });
+  // Comme l'Urssaf : CA, cotisations et CFP arrondis chacun à l'euro
+  bases.forEach((b) => {
+    const ca = Math.round(b.amount);
+    res.contrib += Math.round((ca * _urssafRate(b.rate, b.acre)) / 100) +
+      Math.round((ca * URSSAF_CFP_RATE) / 100);
+  });
+  return res;
+}
+
+function _urssafPeriodLabel(start, step) {
+  const y = Math.floor(start / 12);
+  const m = start % 12;
+  const name = (i) => new Date(2000, i, 1).toLocaleDateString("fr-FR", { month: "long" });
+  return step === 1 ? `${name(m)} ${y}` : `T${m / 3 + 1} ${y} (${name(m)} à ${name(m + 2)})`;
+}
+
+function renderUrssafPanel() {
+  const box = document.getElementById("urssafBody");
+  if (!box) return;
+  const step = _urssafStep();
+  if (_urssafPeriod === null) _urssafPeriod = _urssafDefaultPeriod(step);
+  const r = computeUrssafPeriod(_urssafPeriod, step);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const cur = now.getFullYear() * 12 + now.getMonth();
+  const due = _urssafDueDate(_urssafPeriod, step);
+  const running = cur < _urssafPeriod + step;
+  const split = localStorage.getItem("urssafSplit") !== "0";
+  // L'Urssaf attend des euros entiers
+  const goods = Math.round(r.goods);
+  const services = Math.round(r.services);
+  const dueFr = due.toLocaleDateString("fr-FR");
+
+  document.getElementById("urssafFreq").value = step === 1 ? "mois" : "trimestre";
+  document.getElementById("urssafSplit").checked = split;
+  document.getElementById("urssafPeriodLabel").textContent = _urssafPeriodLabel(_urssafPeriod, step);
+
+  const row = (label, sub, value) => `
+    <div class="urssaf-row">
+      <div><strong>${label}</strong><small>${sub}</small></div>
+      <button type="button" class="urssaf-copy" title="Copier" onclick="copyUrssafAmount(${value})">${value.toLocaleString("fr-FR")} € <span>Copier</span></button>
+    </div>`;
+
+  box.innerHTML =
+    `<div class="urssaf-due">${running
+      ? `Période pas terminée : ces montants peuvent encore changer. À déclarer avant le ${dueFr}.`
+      : today <= due ? `À déclarer avant le ${dueFr}.` : `Date limite passée (${dueFr}).`}</div>` +
+    (split ? row("Ventes de marchandises", "Produits et fournitures", goods) : "") +
+    row("Prestations de services", "Main-d'œuvre, entretien, dépannage, déplacement (artisanal / commercial)", services) +
+    `<div class="urssaf-total"><span>Total encaissé (${r.count} facture${r.count > 1 ? "s" : ""})</span><span>${formatEuroCA(r.goods + r.services)}</span></div>
+     <div class="urssaf-total"><span>Cotisations estimées</span><span>${formatEuroCA(r.contrib)}</span></div>` +
+    (r.lines.length ? `<details class="urssaf-lines"><summary>Voir les ${r.lines.length} ligne${r.lines.length > 1 ? "s" : ""} comptée${r.lines.length > 1 ? "s" : ""} en ventes</summary>${r.lines.map((l) =>
+      `<div><span>${escapeHtml(l.number)} · ${escapeHtml(l.desc)}</span><span>${formatEuroCA(l.total)}</span></div>`).join("")}</details>` : "");
+}
+
+function moveUrssafPeriod(dir) {
+  _urssafPeriod += dir * _urssafStep();
+  renderUrssafPanel();
+}
+
+function saveUrssafSettings() {
+  localStorage.setItem("urssafFreq", document.getElementById("urssafFreq").value);
+  localStorage.setItem("urssafSplit", document.getElementById("urssafSplit").checked ? "1" : "0");
+  _urssafPeriod = null;
+  renderCAReport();
+}
+
+function copyUrssafAmount(value) {
+  const fail = () => showToast("Copie impossible, recopie : " + value, "error");
+  if (!navigator.clipboard) return fail();
+  navigator.clipboard.writeText(String(value)).then(() => showToast(value + " copié"), fail);
+}
+
 /**
  * Retourne les stats par mois pour une année donnée.
  * year = null => toutes années confondues (utile pour "Toutes").
@@ -5167,6 +5316,8 @@ function computeCAMonthsForYear(year) {
     totalTVA: 0,
     totalTTC: 0,
     paidTTC: 0,
+    paidGoods: 0,    // encaissé HT : ventes (produits, fournitures)
+    paidServices: 0, // encaissé HT : prestations
     unpaidTTC: 0,
     paidCount: 0,
     unpaidCount: 0,
@@ -5191,6 +5342,9 @@ function computeCAMonthsForYear(year) {
       month.totalTVA += tva;
       month.totalTTC += ttc;
       month.paidTTC  += ttc;
+      const split = splitInvoiceUrssaf(d);
+      month.paidGoods    += split.goods;
+      month.paidServices += split.services;
       month.paidCount += 1;
     } else {
       // 📋 Facture non payée → classée par date d'émission (activité de facturation)
@@ -5396,7 +5550,14 @@ function renderCAReport() {
     _caURate = urssafEl ? (parseFloat(urssafEl.value) || 0) : 21.2;
     _caIRate = impotEl ? (parseFloat(impotEl.value) || 0) : 6;
 
+    // Taux des ventes (produits, fournitures)
+    const saleEl = document.getElementById("caUrssafSaleRate");
+    const savedS = localStorage.getItem("caUrssafSaleRate");
+    if (saleEl && savedS != null && document.activeElement !== saleEl) saleEl.value = savedS;
+    const saleRate = saleEl ? (parseFloat(saleEl.value) || 0) : 12.3;
+
     try {
+      localStorage.setItem("caUrssafSaleRate", String(saleRate));
       localStorage.setItem("caUrssafRate", String(_caURate));
       localStorage.setItem("caImpotRate", String(_caIRate));
     } catch (e) {}
@@ -5405,7 +5566,8 @@ function renderCAReport() {
       const paidM = m.paidTTC || 0;
       // ACRE : -50 % d'URSSAF sur les mois concernés (seulement si une année précise est choisie)
       const acre = (selectedYear && typeof _acreActive === "function" && _acreActive(selectedYear, idx));
-      const u = paidM * (acre ? _caURate * 0.5 : _caURate) / 100;
+      const u = (m.paidServices * (_urssafRate(_caURate, acre) + URSSAF_CFP_RATE) +
+        m.paidGoods * (_urssafRate(saleRate, acre) + URSSAF_CFP_RATE)) / 100;
       const i = paidM * _caIRate / 100; // l'impôt n'est pas réduit par l'ACRE
       _caUrssafByMonth[idx] = u;
       _caImpotByMonth[idx] = i;
@@ -5423,6 +5585,7 @@ function renderCAReport() {
     _set("caNetImpot", _caImpotTotal);
     _set("caNetRemaining", net);
   }
+  renderUrssafPanel();
 
   const now = new Date();
   const monthNames = [
@@ -5703,6 +5866,8 @@ function exportCAURSSAFCSV() {
   const quarters  = [0,1,2,3].map(q => ({
     ca:  months.slice(q*3, q*3+3).reduce((s,m) => s + (m.paidTTC   || 0), 0),
     cnt: months.slice(q*3, q*3+3).reduce((s,m) => s + (m.paidCount || 0), 0),
+    goods:    months.slice(q*3, q*3+3).reduce((s,m) => s + (m.paidGoods    || 0), 0),
+    services: months.slice(q*3, q*3+3).reduce((s,m) => s + (m.paidServices || 0), 0),
   }));
 
   // ════════════════════════════════
@@ -5783,7 +5948,7 @@ function exportCAURSSAFCSV() {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(8.5);
   doc.setTextColor(...C.dark);
-  doc.text("Montants a declarer par trimestre :", M, y);
+  doc.text("Recapitulatif par trimestre :", M, y);
   y += 5;
 
   const bW = (W - 6) / 2;
@@ -5808,7 +5973,14 @@ function exportCAURSSAFCSV() {
     doc.setFont("helvetica", "bold");
     doc.setFontSize(8);
     doc.setTextColor(...C.blue);
-    doc.text(QTRIM[qi], bx + 8, by + 9);
+    doc.text(QTRIM[qi], bx + 8, by + 7);
+
+    // Répartition à recopier sur l'Urssaf
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(7.5);
+    doc.setTextColor(...C.dark);
+    doc.text("Ventes : " + fmt(q.goods), bx + 8, by + 12.5);
+    doc.text("Services : " + fmt(q.services), bx + bW - 5, by + 12.5, { align: "right" });
 
     // Montant
     doc.setFont("helvetica", "bold");
@@ -5834,8 +6006,8 @@ function exportCAURSSAFCSV() {
   doc.text("Detail mensuel :", M, y);
   y += 5;
 
-  const cW  = [40, 22, 48, 48, 24];
-  const cX  = [M, M+40, M+62, M+110, M+158];
+  const cW  = [32, 16, 40, 40, 40, 14];
+  const cX  = [M, M+32, M+48, M+88, M+128, M+168];
   const hH  = 7.5;
   const rH  = 6.2;
 
@@ -5845,7 +6017,7 @@ function exportCAURSSAFCSV() {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(7.5);
   doc.setTextColor(...C.white);
-  [["Mois",0,"left"],["Fact.",1,"right"],["CA HT",2,"right"],["CA TTC",3,"right"],["Trim.",4,"right"]].forEach(([lbl,i,al]) => {
+  [["Mois",0,"left"],["Fact.",1,"right"],["Ventes",2,"right"],["Services",3,"right"],["Encaisse",4,"right"],["Trim.",5,"right"]].forEach(([lbl,i,al]) => {
     const tx = al === "left" ? cX[i] + 3 : cX[i] + cW[i] - 2;
     doc.text(lbl, tx, y + 5.2, { align: al });
   });
@@ -5853,7 +6025,6 @@ function exportCAURSSAFCSV() {
 
   months.forEach((m, idx) => {
     const ca  = m.paidTTC   || 0;
-    const ht  = m.totalHT   || 0;
     const cnt = m.paidCount || 0;
 
     if (idx % 2 === 0) {
@@ -5873,21 +6044,21 @@ function exportCAURSSAFCSV() {
     doc.setTextColor(...(cnt > 0 ? C.dark : C.grey));
     doc.text(cnt > 0 ? String(cnt) : "-", cX[1] + cW[1] - 2, midY, { align: "right" });
 
-    // HT
-    doc.setTextColor(...C.grey);
-    doc.text(ca > 0 ? fmt(ht) : "-", cX[2] + cW[2] - 2, midY, { align: "right" });
+    // Ventes / services
+    doc.text(m.paidGoods > 0 ? fmt(m.paidGoods) : "-", cX[2] + cW[2] - 2, midY, { align: "right" });
+    doc.text(m.paidServices > 0 ? fmt(m.paidServices) : "-", cX[3] + cW[3] - 2, midY, { align: "right" });
 
     // TTC
     doc.setFont("helvetica", ca > 0 ? "bold" : "normal");
     doc.setTextColor(...(ca > 0 ? C.dark : C.grey));
-    doc.text(ca > 0 ? fmt(ca) : "-", cX[3] + cW[3] - 2, midY, { align: "right" });
+    doc.text(ca > 0 ? fmt(ca) : "-", cX[4] + cW[4] - 2, midY, { align: "right" });
 
     // Trimestre (1er mois uniquement)
     if (idx % 3 === 0) {
       doc.setFont("helvetica", "normal");
       doc.setFontSize(7);
       doc.setTextColor(...C.blue);
-      doc.text("T" + (Math.floor(idx/3) + 1), cX[4] + cW[4] - 2, midY, { align: "right" });
+      doc.text("T" + (Math.floor(idx/3) + 1), cX[5] + cW[5] - 2, midY, { align: "right" });
     }
 
     y += rH;

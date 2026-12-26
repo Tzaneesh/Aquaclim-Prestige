@@ -2406,6 +2406,27 @@
       </div>
     </div>
 
+    <!-- 🧾 Montants à recopier sur le site de l'Urssaf -->
+    <div class="urssaf-panel">
+      <div class="urssaf-head">
+        <span>🧾 À recopier sur l'Urssaf</span>
+        <select id="urssafFreq" aria-label="Rythme de déclaration" onchange="saveUrssafSettings()">
+          <option value="trimestre">Je déclare par trimestre</option>
+          <option value="mois">Je déclare par mois</option>
+        </select>
+      </div>
+      <div class="urssaf-nav">
+        <button type="button" aria-label="Période précédente" onclick="moveUrssafPeriod(-1)">◀</button>
+        <strong id="urssafPeriodLabel">–</strong>
+        <button type="button" aria-label="Période suivante" onclick="moveUrssafPeriod(1)">▶</button>
+      </div>
+      <div id="urssafBody"></div>
+      <label class="urssaf-split">
+        <input type="checkbox" id="urssafSplit" checked onchange="saveUrssafSettings()">
+        <span>Séparer les produits et fournitures de la main-d'œuvre</span>
+      </label>
+    </div>
+
     <!-- 🧮 Ce qu'il te reste (URSSAF + impôts estimés) -->
     <div class="ca-net-panel" id="caNetPanel">
       <div class="ca-net-head">
@@ -2413,8 +2434,11 @@
         <span class="ca-net-badge">calculé sur le CA encaissé</span>
       </div>
       <div class="ca-net-rates">
-        <label>Charges URSSAF (%)
+        <label>URSSAF main-d'œuvre (%)
           <input type="number" id="caUrssafRate" value="21.2" step="0.1" min="0" inputmode="decimal" oninput="renderCAReport()">
+        </label>
+        <label>URSSAF produits / fournitures (%)
+          <input type="number" id="caUrssafSaleRate" value="12.3" step="0.1" min="0" inputmode="decimal" oninput="renderCAReport()">
         </label>
         <label>Impôts estimés (%)
           <input type="number" id="caImpotRate" value="6" step="0.5" min="0" inputmode="decimal" oninput="renderCAReport()">
@@ -2439,7 +2463,7 @@
         <div class="ca-net-line"><span>− Impôts (est.)</span><span id="caNetImpot">–</span></div>
         <div class="ca-net-line ca-net-total"><span>= Net qui te reste</span><span id="caNetRemaining">–</span></div>
       </div>
-      <div class="ca-net-hint">💡 Estimation indicative. Ajuste les % selon ta situation (URSSAF micro-BIC services ≈ 21,2 %). Pense à mettre l'URSSAF de côté à chaque encaissement.</div>
+      <div class="ca-net-hint">💡 Estimation indicative. Ajuste les % selon ta situation (taux 2026 sans ACRE : 21,2 % sur la main-d'œuvre, 12,3 % sur les ventes ; l'appli ajoute les 0,3 % de formation). Pense à mettre l'URSSAF de côté à chaque encaissement.</div>
     </div>
 
     <!-- Graphique -->

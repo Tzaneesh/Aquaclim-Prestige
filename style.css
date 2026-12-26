@@ -2787,6 +2787,102 @@ body.dark-mode #planningClientSuggestions .pcs-item:active { background: #2a3f5f
   padding: 16px 16px 12px;
 }
 
+/* 🧾 Montants à recopier sur l'Urssaf */
+.urssaf-panel {
+  margin: 4px 0 18px;
+  border: 1px solid #bcd7f5;
+  background: #f5faff;
+  color: #1e293b;
+  border-radius: 14px;
+  padding: 16px 18px;
+}
+.urssaf-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-weight: 800;
+  font-size: 15px;
+  color: #0d47a1;
+}
+.urssaf-head select {
+  width: auto;
+  margin: 0;
+  padding: 7px 10px;
+  font-size: 14px;
+}
+.urssaf-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 12px 0 8px;
+  text-align: center;
+}
+.urssaf-nav button {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border: 1px solid #bcd7f5;
+  border-radius: 10px;
+  background: #fff;
+  color: #0d47a1;
+  cursor: pointer;
+}
+.urssaf-due { font-size: 13px; color: #475569; margin-bottom: 8px; }
+.urssaf-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid #dbe9f8;
+}
+.urssaf-row small { display: block; font-size: 12px; color: #64748b; }
+.urssaf-copy {
+  flex: none;
+  min-height: 44px;
+  padding: 6px 12px;
+  border: 1px solid #1976d2;
+  border-radius: 10px;
+  background: #fff;
+  color: #0d47a1;
+  font-size: 17px;
+  font-weight: 800;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.urssaf-copy span { margin-left: 6px; font-size: 12px; font-weight: 600; }
+.urssaf-total {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 0;
+  font-size: 14px;
+}
+.urssaf-lines { margin-top: 8px; font-size: 13px; }
+.urssaf-lines summary { padding: 8px 0; color: #0d47a1; cursor: pointer; }
+.urssaf-lines div { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; }
+.urssaf-lines div span:last-child { flex: none; }
+.urssaf-split {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 0;
+  font-size: 13px;
+  cursor: pointer;
+}
+.urssaf-split input { flex: none; width: auto; margin: 0; }
+body.dark-mode .urssaf-panel { background: #1c2838; border-color: #2f4a6b; color: #e5e7eb; }
+body.dark-mode .urssaf-head,
+body.dark-mode .urssaf-lines summary { color: #90caf9; }
+body.dark-mode .urssaf-due,
+body.dark-mode .urssaf-row small { color: #a8b3c4; }
+body.dark-mode .urssaf-row { border-color: #2f4a6b; }
+body.dark-mode .urssaf-nav button,
+body.dark-mode .urssaf-copy { background: #252540; border-color: #4a6fa0; color: #cfe5ff; }
+
 /* 🧮 Carte "Ce qu'il te reste" (URSSAF + impôts) */
 .ca-net-panel {
   margin: 4px 0 22px;
